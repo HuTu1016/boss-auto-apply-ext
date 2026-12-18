@@ -1,0 +1,59 @@
+{
+  "manifest_version": 3,
+  "name": "BOSS 智能筛选自动投递助手",
+  "version": "1.0.0",
+  "description": "纯本地运行的 BOSS 直聘智能筛选与自动沟通助手：支持主世界岗位捕获、定时分批（150日上限）、黑名单、防风控随机节拍、独立窗口多段自我介绍与图片简历发送。",
+  "permissions": [
+    "storage",
+    "alarms",
+    "tabs"
+  ],
+  "host_permissions": [
+    "https://www.zhipin.com/*"
+  ],
+  "background": {
+    "service_worker": "background.js"
+  },
+  "action": {
+    "default_popup": "popup/popup.html",
+    "default_title": "BOSS 自动投递助手",
+    "default_icon": {
+      "16": "assets/icon_16.png",
+      "32": "assets/icon_32.png",
+      "48": "assets/icon_48.png",
+      "128": "assets/icon_128.png"
+    }
+  },
+  "icons": {
+    "16": "assets/icon_16.png",
+    "32": "assets/icon_32.png",
+    "48": "assets/icon_48.png",
+    "128": "assets/icon_128.png"
+  },
+  "content_scripts": [
+    {
+      "matches": [
+        "https://www.zhipin.com/*"
+      ],
+      "js": [
+        "content/boss-capture.js"
+      ],
+      "run_at": "document_start",
+      "world": "MAIN"
+    },
+    {
+      "matches": [
+        "https://www.zhipin.com/*"
+      ],
+      "js": [
+        "shared/defaults.js",
+        "shared/rules.js",
+        "content/boss-api.js",
+        "content/boss-chat.js",
+        "content/boss-runner.js",
+        "content/boss-panel.js"
+      ],
+      "run_at": "document_idle"
+    }
+  ]
+}

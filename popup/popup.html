@@ -1,0 +1,78 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+  <meta charset="UTF-8" />
+  <title>BOSS 自动投递助手</title>
+  <link rel="stylesheet" href="popup.css" />
+</head>
+<body>
+  <header class="header">
+    <div>
+      <h1>BOSS 自动投递助手</h1>
+      <p class="subtitle" id="statusText">加载中…</p>
+    </div>
+    <span id="statusBadge" class="badge idle">待机</span>
+  </header>
+
+  <div id="alertBox" class="alert hidden">
+    <div id="alertText"></div>
+    <button id="unlockRiskBtn" class="btn small hidden" style="margin-top:6px;width:100%;">我已人工确认无异常，解除风控锁定</button>
+  </div>
+
+  <section class="stats-grid">
+    <div class="stat">
+      <span class="label" id="morningLabel">上午 (10:30)</span>
+      <strong id="morningCount">0 / 75</strong>
+    </div>
+    <div class="stat">
+      <span class="label" id="afternoonLabel">下午 (14:30)</span>
+      <strong id="afternoonCount">0 / 75</strong>
+    </div>
+    <div class="stat">
+      <span class="label">今日总计</span>
+      <strong id="totalCount">0 / 150</strong>
+    </div>
+  </section>
+
+  <section class="card">
+    <div class="info-row">
+      <span>近 1 小时安全水位</span>
+      <strong id="hourlySummary">0 / 35</strong>
+    </div>
+    <div class="info-row">
+      <span>定时排程</span>
+      <strong id="scheduleSummary">--</strong>
+    </div>
+    <div class="info-row">
+      <span>自动发送</span>
+      <strong id="chatSummary">--</strong>
+    </div>
+    <div class="info-row">
+      <span>去重库 / 日志</span>
+      <strong id="metaSummary">0 / 0</strong>
+    </div>
+    <label class="toggle-row">
+      <input type="checkbox" id="dryRunToggle" />
+      <span>试运行模式（仅高亮筛选结果，不发真实沟通）</span>
+    </label>
+  </section>
+
+  <section class="actions">
+    <button id="toggleRunBtn" class="btn primary">开始试运行</button>
+    <button id="openJobsBtn" class="btn">前往 BOSS 岗位页</button>
+  </section>
+
+  <section class="actions small-row">
+    <button id="exportCsvBtn" class="btn small">导出 CSV 日志</button>
+    <button id="exportJsonBtn" class="btn small">导出 JSON 日志</button>
+  </section>
+
+  <footer class="footer">
+    完整筛选规则、多段自我介绍与图片简历请在 BOSS 岗位页悬浮面板的「设置」中编辑。
+  </footer>
+
+  <script src="../shared/defaults.js"></script>
+  <script src="../shared/rules.js"></script>
+  <script src="popup.js"></script>
+</body>
+</html>
