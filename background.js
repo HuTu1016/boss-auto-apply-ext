@@ -8,6 +8,29 @@ const BOSS_JOBS_URL_PATTERN = "https://www.zhipin.com/web/geek/jobs*";
 const BOSS_CHAT_PAGE_URL = "https://www.zhipin.com/web/geek/chat";
 
 let activeChatTabId = null;
+const chatTaskStore = new Map();
+let chatTaskSeq = 0;
+
+function cleanupOldChatTasks() {
+  const now = Date.now();
+  for (const [id, entry] of chatTaskStore.entries()) {
+    if (entry.done && now - (entry.updatedAt || 0) > 5 * 60 * 1000) {
+      chatTaskStore.delete(id);
+    }
+  }
+}
+
+// MV3 Service Worker 保活：在执行长耗时异步任务期间定期调用轻量 Chrome API，避免 30s 空闲被浏览器终止
+function startKeepAlive() {
+  const timer = setInterval(() => {
+    try {
+      chrome.runtime.getPlatformInfo(() => {
+        void chrome.runtime.lastError;
+      });
+    } catch (_) {}
+  }, 20000);
+  return () => clearInterval(timer);
+}
 
 function isRiskRedirectUrl(url) {
   return /\/web\/(user|passport)\/|verify\.html|verify-slider/i.test(String(url || ""));
@@ -290,11 +313,16 @@ async function startBatchRun({ preferredBatch = null, preferredTabId = null, tri
 async function waitForChatPage(tabId, timeoutMs = 20000) {
   const deadline = Date.now() + timeoutMs;
   while (Date.now() < deadline) {
+    let tab;
     try {
-      const tab = await chrome.tabs.get(tabId);
-      if (tab && isRiskRedirectUrl(tab.url)) {
-        return { ready: false, riskDetected: true, reason: "聊天窗口跳转至安全验证/登录页 (verify.html)" };
-      }
+      tab = await chrome.tabs.get(tabId);
+    } catch (_) {
+      return { ready: false, riskDetected: false, reason: "聊天窗口已提前关闭" };
+    }
+    if (tab && isRiskRedirectUrl(tab.url)) {
+      return { ready: false, riskDetected: true, reason: "聊天窗口跳转至安全验证/登录页 (verify.html)" };
+    }
+    try {
       const pong = await chrome.tabs.sendMessage(tabId, { type: "CHAT_PING" });
       if (pong && pong.ok) return { ready: true, riskDetected: false };
     } catch (_) {}
@@ -303,82 +331,128 @@ async function waitForChatPage(tabId, timeoutMs = 20000) {
   return { ready: false, riskDetected: true, reason: "聊天页超时未就绪（可能未登录或触发安全验证）" };
 }
 
-function sendChatTaskWithTimeout(tabId, payload, timeoutMs = 90000) {
+function sendChatTaskWithTimeout(tabId, payload, timeoutMs = 60000) {
   return Promise.race([
-    chrome.tabs.sendMessage(tabId, payload).catch((e) => ({ ok: false, error: e.message || "消息发送失败" })),
-    Rules.sleep(timeoutMs).then(() => ({ ok: false, error: "聊天任务超时(90s)" }))
+    chrome.tabs.sendMessage(tabId, payload).catch((e) => ({ ok: false, error: (e && e.message) || "消息发送失败" })),
+    Rules.sleep(timeoutMs).then(() => ({ ok: false, error: `聊天任务超时(${Math.round(timeoutMs / 1000)}s)` }))
   ]);
 }
 
 async function runChatBatch(item) {
+  const stopKeepAlive = startKeepAlive();
   let win;
   try {
-    win = await chrome.windows.create({
-      url: BOSS_CHAT_PAGE_URL,
-      focused: true,
-      width: 1200,
-      height: 800,
-      top: 0,
-      left: 0
-    });
-  } catch (e) {
-    return { success: false, error: `创建聊天窗口失败(${e.message || ""})` };
-  }
-
-  const tab = win && win.tabs && win.tabs[0];
-  if (!tab || !tab.id) {
-    if (win && win.id) chrome.windows.remove(win.id).catch(() => {});
-    return { success: false, error: "聊天窗口标签页创建失败" };
-  }
-
-  activeChatTabId = tab.id;
-  try {
-    const waitRes = await waitForChatPage(tab.id, 20000);
-    if (!waitRes.ready) {
-      return {
-        success: false,
-        error: waitRes.reason || "聊天页未就绪",
-        riskDetected: Boolean(waitRes.riskDetected)
-      };
+    try {
+      win = await chrome.windows.create({
+        url: BOSS_CHAT_PAGE_URL,
+        focused: true,
+        width: 1200,
+        height: 800,
+        top: 0,
+        left: 0
+      });
+    } catch (e) {
+      return { success: false, error: `创建聊天窗口失败(${(e && e.message) || ""})` };
     }
 
-    const results = [];
-    let allOk = true;
-    let riskDetected = false;
-    for (const kind of item.tasks || []) {
-      const runState = await getRunState();
-      if (!runState.running) {
-        results.push(`${kind}:已中止`);
-        allOk = false;
-        break;
+    const tab = win && win.tabs && win.tabs[0];
+    if (!tab || !tab.id) {
+      if (win && win.id) chrome.windows.remove(win.id).catch(() => {});
+      return { success: false, error: "聊天窗口标签页创建失败" };
+    }
+
+    activeChatTabId = tab.id;
+    try {
+      const waitRes = await waitForChatPage(tab.id, 20000);
+      if (!waitRes.ready) {
+        return {
+          success: false,
+          error: waitRes.reason || "聊天页未就绪",
+          riskDetected: Boolean(waitRes.riskDetected)
+        };
       }
 
-      const payload = {
-        type: "DO_CHAT_TASK",
-        kind,
-        bossName: item.bossName || "",
-        brandName: item.brandName || "",
-        jobName: item.jobName || "",
-        renderedGreetings: Array.isArray(item.renderedGreetings) ? item.renderedGreetings : null
-      };
-      const res = await sendChatTaskWithTimeout(tab.id, payload, 90000);
-      const ok = Boolean(res && res.ok);
-      if (!ok) allOk = false;
-      if (res && res.riskDetected) {
-        riskDetected = true;
-        results.push(`${kind}:风控拦截(${res.error || "安全验证"})`);
-        break;
+      const results = [];
+      let allOk = true;
+      let riskDetected = false;
+      for (const kind of item.tasks || []) {
+        const runState = await getRunState();
+        if (!runState.running) {
+          results.push(`${kind}:已中止`);
+          allOk = false;
+          break;
+        }
+
+        // 检查聊天窗口是否已被意外关闭
+        try {
+          await chrome.tabs.get(tab.id);
+        } catch (_) {
+          results.push(`${kind}:失败(聊天窗口已关闭)`);
+          allOk = false;
+          break;
+        }
+
+        const payload = {
+          type: "DO_CHAT_TASK",
+          kind,
+          bossName: item.bossName || "",
+          brandName: item.brandName || "",
+          jobName: item.jobName || "",
+          renderedGreetings: Array.isArray(item.renderedGreetings) ? item.renderedGreetings : null
+        };
+        const res = await sendChatTaskWithTimeout(tab.id, payload, 60000);
+        const ok = Boolean(res && res.ok);
+        if (!ok) allOk = false;
+        if (res && res.riskDetected) {
+          riskDetected = true;
+          results.push(`${kind}:风控拦截(${res.error || "安全验证"})`);
+          break;
+        }
+        results.push(`${kind}:${ok ? "成功" : `失败(${(res && res.error) || "未知原因"})`}`);
+        await Rules.sleep(Rules.randomInt(900, 1600));
       }
-      results.push(`${kind}:${ok ? "成功" : `失败(${(res && res.error) || "未知原因"})`}`);
-      await Rules.sleep(Rules.randomInt(900, 1600));
+      return { success: allOk, results, riskDetected };
+    } finally {
+      activeChatTabId = null;
+      // 发送完毕短暂停留，避免窗口毫秒级闪现关闭
+      await Rules.sleep(Rules.randomInt(700, 1400));
+      if (win && win.id) chrome.windows.remove(win.id).catch(() => {});
     }
-    return { success: allOk, results, riskDetected };
   } finally {
-    activeChatTabId = null;
-    // 发送完毕短暂停留，避免窗口毫秒级闪现关闭
-    await Rules.sleep(Rules.randomInt(700, 1400));
-    chrome.windows.remove(win.id).catch(() => {});
+    stopKeepAlive();
   }
+}
+
+function startAsyncChatTask(item) {
+  cleanupOldChatTasks();
+  chatTaskSeq += 1;
+  const taskId = `chat_${Date.now()}_${chatTaskSeq}`;
+  const entry = {
+    taskId,
+    done: false,
+    result: null,
+    createdAt: Date.now(),
+    updatedAt: Date.now()
+  };
+  chatTaskStore.set(taskId, entry);
+
+  runChatBatch(item)
+    .then((res) => {
+      entry.done = true;
+      entry.result = res;
+      entry.updatedAt = Date.now();
+    })
+    .catch((err) => {
+      entry.done = true;
+      entry.result = {
+        success: false,
+        error: (err && err.message) || "聊天任务执行异常",
+        riskDetected: false
+      };
+      entry.updatedAt = Date.now();
+    });
+
+  return taskId;
 }
 
 // ================================ 生命周期事件 ================================
@@ -648,6 +722,22 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
         break;
       }
 
+      case "START_CHAT_TASK": {
+        const taskId = startAsyncChatTask(msg);
+        sendResponse({ ok: true, taskId });
+        break;
+      }
+
+      case "GET_CHAT_TASK_STATUS": {
+        const entry = msg.taskId ? chatTaskStore.get(msg.taskId) : null;
+        if (!entry) {
+          sendResponse({ ok: true, missing: true, done: true, result: { success: false, error: "聊天任务状态丢失（后台进程可能已重启）" } });
+        } else {
+          sendResponse({ ok: true, done: Boolean(entry.done), result: entry.result });
+        }
+        break;
+      }
+
       case "QUEUE_CHAT_SEND": {
         const res = await runChatBatch(msg);
         sendResponse(res);
@@ -703,7 +793,9 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
         sendResponse({ ok: false, reason: "Unknown message type" });
     }
   })().catch((err) => {
-    sendResponse({ ok: false, reason: err && err.message ? err.message : "后台处理异常" });
+    try {
+      sendResponse({ ok: false, reason: err && err.message ? err.message : "后台处理异常" });
+    } catch (_) {}
   });
   return true;
 });

@@ -153,6 +153,39 @@
       return { ok: true };
     }
 
+    isTransientRuntimeError(err) {
+      const msg = String((err && err.message) || err || "").toLowerCase();
+      return (
+        msg.includes("message channel closed") ||
+        msg.includes("message port closed") ||
+        msg.includes("receiving end does not exist")
+      );
+    }
+
+    isContextInvalidatedError(err) {
+      const msg = String((err && err.message) || err || "").toLowerCase();
+      return msg.includes("extension context invalidated");
+    }
+
+    async sendRuntimeMessage(payload, { retries = 3, retryDelayMs = 600 } = {}) {
+      let lastErr = null;
+      for (let attempt = 0; attempt <= retries; attempt++) {
+        if (!chrome.runtime || !chrome.runtime.id) {
+          throw new Error("Extension context invalidated");
+        }
+        try {
+          return await chrome.runtime.sendMessage(payload);
+        } catch (err) {
+          lastErr = err;
+          if (!this.isTransientRuntimeError(err) || attempt === retries) {
+            throw err;
+          }
+          await Rules.sleep(retryDelayMs * (attempt + 1));
+        }
+      }
+      throw lastErr;
+    }
+
     async sendChatFollowup(rawJob, config, imageResumeCount) {
       const hrKey = `${rawJob.encryptBossId || `${rawJob.bossName || ""}-${rawJob.brandName || ""}`}`.toLowerCase();
       const tasks = [];
@@ -185,14 +218,56 @@
         "info"
       );
 
-      const res = await chrome.runtime.sendMessage({
-        type: "QUEUE_CHAT_SEND",
+      // 使用短消息启动 + 轮询结果，彻底规避 MV3 Service Worker 长连接通道超时断开
+      const startResp = await this.sendRuntimeMessage({
+        type: "START_CHAT_TASK",
         bossName: rawJob.bossName || "",
         brandName: rawJob.brandName || "",
         jobName: rawJob.jobName || "",
         tasks,
         renderedGreetings
       });
+
+      if (!startResp || !startResp.ok || !startResp.taskId) {
+        return {
+          ok: false,
+          text: (startResp && (startResp.reason || startResp.error)) || "启动聊天发送任务失败",
+          riskDetected: false
+        };
+      }
+
+      const taskId = startResp.taskId;
+      const pollDeadline = Date.now() + 180000;
+      let res = null;
+
+      while (Date.now() < pollDeadline) {
+        await Rules.sleep(1200);
+        if (!this.isRunning) {
+          return { ok: false, text: "已中止", riskDetected: false };
+        }
+        let pollResp;
+        try {
+          pollResp = await this.sendRuntimeMessage({
+            type: "GET_CHAT_TASK_STATUS",
+            taskId
+          });
+        } catch (err) {
+          if (this.isContextInvalidatedError(err)) throw err;
+          return {
+            ok: false,
+            text: `后台通信中断(${(err && err.message) || "未知错误"})`,
+            riskDetected: false
+          };
+        }
+        if (pollResp && pollResp.done) {
+          res = pollResp.result || { success: false, error: "聊天任务无返回结果" };
+          break;
+        }
+      }
+
+      if (!res) {
+        return { ok: false, text: "聊天窗口任务等待超时(180s)", riskDetected: false };
+      }
 
       if (res && Array.isArray(res.results)) {
         const summary = res.results
@@ -220,7 +295,7 @@
       this.log(`风控熔断停止：${reason}`, "error");
       this.isRunning = false;
       this.emit("state", { running: false });
-      await chrome.runtime.sendMessage({ type: "PAUSE_FOR_RISK", reason }).catch(() => {});
+      await this.sendRuntimeMessage({ type: "PAUSE_FOR_RISK", reason }).catch(() => {});
     }
 
     async start(batch, triggerSource) {
@@ -237,7 +312,19 @@
       this.emit("state", { running: true, batch: this.activeBatch });
 
       this._runLoop(triggerSource).catch(async (err) => {
-        await this.triggerRiskStop(`运行未捕获异常：${err && err.message ? err.message : err}`);
+        const msg = (err && err.message) || String(err || "未知异常");
+        // 插件自身通信中断或扩展重载不视为 BOSS 风控，避免误触发风控熔断锁定
+        if (this.isContextInvalidatedError(err) || this.isTransientRuntimeError(err)) {
+          const stopReason = this.isContextInvalidatedError(err)
+            ? "扩展已更新或重载，任务已安全暂停，请刷新页面后继续"
+            : `后台通信暂时中断(${msg})，任务已安全暂停（非风控，可直接重新开始）`;
+          this.log(stopReason, "warn");
+          this.isRunning = false;
+          this.emit("state", { running: false });
+          await this.sendRuntimeMessage({ type: "RUN_FINISHED", reason: stopReason }).catch(() => {});
+          return;
+        }
+        await this.triggerRiskStop(`运行未捕获异常：${msg}`);
       });
 
       return { ok: true };
@@ -251,7 +338,7 @@
     }
 
     async _runLoop(triggerSource) {
-      const status = await chrome.runtime.sendMessage({ type: "GET_STATUS" });
+      const status = await this.sendRuntimeMessage({ type: "GET_STATUS" });
       if (!status || !status.ok) {
         this.log("读取扩展配置失败，已中止", "error");
         this.stop();
@@ -267,12 +354,12 @@
           this.log(textCheck.reason, "error");
           this.isRunning = false;
           this.emit("state", { running: false });
-          await chrome.runtime.sendMessage({ type: "RUN_FINISHED", reason: textCheck.reason });
+          await this.sendRuntimeMessage({ type: "RUN_FINISHED", reason: textCheck.reason });
           return;
         }
       }
 
-      const appliedResp = await chrome.runtime.sendMessage({ type: "GET_APPLIED_KEYS" });
+      const appliedResp = await this.sendRuntimeMessage({ type: "GET_APPLIED_KEYS" });
       const appliedSet = new Set((appliedResp && appliedResp.appliedKeys) || []);
 
       const batchText = this.activeBatch === "morning" ? "上午批次" : "下午批次";
@@ -296,7 +383,7 @@
         this.log(reason, "warn");
         this.isRunning = false;
         this.emit("state", { running: false });
-        await chrome.runtime.sendMessage({ type: "RUN_FINISHED", reason });
+        await this.sendRuntimeMessage({ type: "RUN_FINISHED", reason });
         return;
       }
 
@@ -337,7 +424,7 @@
         this.log(reason, "warn");
         this.isRunning = false;
         this.emit("state", { running: false });
-        await chrome.runtime.sendMessage({ type: "RUN_FINISHED", reason });
+        await this.sendRuntimeMessage({ type: "RUN_FINISHED", reason });
         return;
       }
 
@@ -375,7 +462,7 @@
         this.log(finishMsg, "success");
         this.isRunning = false;
         this.emit("state", { running: false });
-        await chrome.runtime.sendMessage({ type: "RUN_FINISHED", reason: finishMsg });
+        await this.sendRuntimeMessage({ type: "RUN_FINISHED", reason: finishMsg });
         return;
       }
 
@@ -395,7 +482,7 @@
           return;
         }
 
-        const quota = await chrome.runtime.sendMessage({ type: "CHECK_QUOTA" });
+        const quota = await this.sendRuntimeMessage({ type: "CHECK_QUOTA" });
         if (!quota || !quota.allowed) {
           const reason = (quota && quota.reason) || "已达到配额上限或已停止";
           this.log(reason, "warn");
@@ -491,7 +578,7 @@
         }
 
         const jobMeta = this.buildJobMeta(rawJob, hrCheck.label);
-        const rec = await chrome.runtime.sendMessage({
+        const rec = await this.sendRuntimeMessage({
           type: "RECORD_APPLY",
           batch: this.activeBatch,
           dryRun: false,
@@ -555,7 +642,7 @@
       this.log(finishMsg, "success");
       this.isRunning = false;
       this.emit("state", { running: false });
-      await chrome.runtime.sendMessage({ type: "RUN_FINISHED", reason: finishMsg });
+      await this.sendRuntimeMessage({ type: "RUN_FINISHED", reason: finishMsg });
     }
 
     _bindMessages() {
