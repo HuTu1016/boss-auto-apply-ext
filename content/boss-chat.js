@@ -124,28 +124,84 @@
     return null;
   }
 
-  function isTargetAlreadyActive(li, bossName, brandName) {
-    if (!document.querySelector("#chat-input")) return false;
-    if (li && (li.classList.contains("selected") || li.querySelector(".selected, .active"))) {
+  // 本页会话级幂等防重表（防止同一 HR 短时间内被重复发送相同类型任务）
+  const recentSentTasks = new Map(); // key: "boss::brand::kind" -> timestamp
+  const SENT_DEDUPE_TTL_MS = 10 * 60 * 1000;
+
+  function makeSentTaskKey(bossName, brandName, kind) {
+    return `${String(bossName || "").trim().toLowerCase()}::${String(brandName || "").trim().toLowerCase()}::${kind}`;
+  }
+
+  function wasRecentlySent(bossName, brandName, kind) {
+    const key = makeSentTaskKey(bossName, brandName, kind);
+    const ts = recentSentTasks.get(key);
+    if (!ts) return false;
+    if (Date.now() - ts > SENT_DEDUPE_TTL_MS) {
+      recentSentTasks.delete(key);
+      return false;
+    }
+    return true;
+  }
+
+  function markRecentlySent(bossName, brandName, kind) {
+    const key = makeSentTaskKey(bossName, brandName, kind);
+    recentSentTasks.set(key, Date.now());
+  }
+
+  function isSessionLiSelected(li) {
+    if (!li) return false;
+    if (li.classList.contains("selected") || li.classList.contains("active")) return true;
+    const inner = li.querySelector(".friend-content, .friend-content-warp");
+    if (inner && (inner.classList.contains("selected") || inner.classList.contains("active"))) {
       return true;
     }
+    return Boolean(li.querySelector(".selected, .active"));
+  }
+
+  function doesHeaderMatchTarget(bossName, brandName) {
+    const cleanBoss = String(bossName || "").trim();
+    const cleanBrand = String(brandName || "").trim();
+    if (!cleanBoss && !cleanBrand) return false;
     const header = document.querySelector(
-      ".chat-conversation .user-info, .chat-conversation .top-info, .chat-user-info"
+      ".chat-conversation .top-info, .chat-conversation .user-info, .chat-conversation .base-info, .chat-user-info"
     );
     if (!header) return false;
     const headerTxt = (header.textContent || "").replace(/\s+/g, " ");
-    if (bossName && !headerTxt.includes(bossName)) return false;
-    if (brandName && !headerTxt.includes(brandName)) return false;
-    return Boolean(bossName || brandName);
+    if (cleanBoss && !headerTxt.includes(cleanBoss)) return false;
+    if (cleanBrand && headerTxt.length > cleanBoss.length + 2 && !headerTxt.includes(cleanBrand)) {
+      // 某些简版顶栏只显示 bossName 不显示公司名，仅在 header 包含明显其他公司时才不强求
+      return Boolean(cleanBoss);
+    }
+    return true;
   }
 
-  async function waitForInputReady(timeoutMs = 1500) {
+  function isTargetAlreadyActive(li, bossName, brandName) {
+    if (!document.querySelector("#chat-input")) return false;
+    if (li && isSessionLiSelected(li)) {
+      // 若顶栏存在且能读到对方姓名，额外确认顶栏与目标一致（防止列表高亮与右侧面板异步不同步）
+      const header = document.querySelector(
+        ".chat-conversation .top-info, .chat-conversation .user-info, .chat-conversation .base-info, .chat-user-info"
+      );
+      if (header && bossName) {
+        const headerTxt = (header.textContent || "").replace(/\s+/g, " ");
+        if (headerTxt.trim() && !headerTxt.includes(String(bossName).trim())) {
+          return false;
+        }
+      }
+      return true;
+    }
+    return doesHeaderMatchTarget(bossName, brandName);
+  }
+
+  async function waitForTargetSessionActive(li, bossName, brandName, timeoutMs = 1800) {
     const deadline = Date.now() + timeoutMs;
     while (Date.now() < deadline) {
-      if (document.querySelector("#chat-input")) return true;
+      if (isTargetAlreadyActive(li, bossName, brandName)) {
+        return true;
+      }
       await Rules.sleep(80);
     }
-    return Boolean(document.querySelector("#chat-input"));
+    return isTargetAlreadyActive(li, bossName, brandName);
   }
 
   async function clickSessionLi(li, bossName, brandName) {
@@ -160,11 +216,18 @@
 
     for (const el of candidates) {
       await simulateClick(el);
-      if (await waitForInputReady(700)) return true;
+      if (await waitForTargetSessionActive(li, bossName, brandName, 1400)) {
+        await Rules.sleep(160);
+        return true;
+      }
       el.click();
-      if (await waitForInputReady(600)) return true;
+      if (await waitForTargetSessionActive(li, bossName, brandName, 1200)) {
+        await Rules.sleep(160);
+        return true;
+      }
     }
-    return Boolean(document.querySelector("#chat-input"));
+    // 严格校验：绝不在未确认切换到目标 HR 时盲目发送（防止发到上一个 HR 窗口造成重复发送）
+    return isTargetAlreadyActive(li, bossName, brandName);
   }
 
   async function openChatSession(bossName, brandName, lookupTimeoutMs = 10000) {
@@ -437,6 +500,11 @@
         return { success: false, results, riskDetected: true, error: stepRisk };
       }
 
+      if (wasRecentlySent(batchMsg.bossName, batchMsg.brandName, kind)) {
+        results.push(`${kind}:已防重跳过`);
+        continue;
+      }
+
       let res;
       if (kind === "greeting") {
         const texts =
@@ -464,7 +532,11 @@
       }
 
       const ok = Boolean(res && res.ok);
-      if (!ok) allOk = false;
+      if (ok) {
+        markRecentlySent(batchMsg.bossName, batchMsg.brandName, kind);
+      } else {
+        allOk = false;
+      }
       results.push(`${kind}:${ok ? "成功" : `失败(${(res && res.error) || "未知"})`}`);
 
       if (i < tasks.length - 1) {
@@ -512,7 +584,7 @@
       if (/\.pdf\b|附件简历/i.test(txt)) {
         return true;
       }
-      if (mode === "image_only") {
+      if (mode !== "attachment_only") {
         const imgs = Array.from(item.querySelectorAll("img")).filter(
           (img) => !img.closest(".figure, .avatar, [class*='avatar']")
         );

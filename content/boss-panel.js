@@ -869,6 +869,7 @@
         excludeHeadhunters: true,
         dedupeByHr: true,
         useAutoSendResume: false,
+        useAutoSendImageResume: false,
         autoReplyResume: {
           ...DEFAULT_CONFIG.autoReplyResume,
           ...(currentConfig.autoReplyResume || {}),

@@ -630,10 +630,20 @@ async function startBatchRun({ preferredBatch = null, preferredTabId = null, tri
 
 function startAsyncChatTask(item) {
   cleanupOldChatTasks();
+  // 按 requestId 幂等去重：防止 sendRuntimeMessage 瞬态重试导致同一岗位启动 2 次聊天发送
+  const reqId = item && item.requestId ? String(item.requestId) : "";
+  if (reqId) {
+    for (const entry of chatTaskStore.values()) {
+      if (entry.requestId === reqId) {
+        return entry.taskId;
+      }
+    }
+  }
   chatTaskSeq += 1;
   const taskId = `chat_${Date.now()}_${chatTaskSeq}`;
   const entry = {
     taskId,
+    requestId: reqId,
     done: false,
     result: null,
     createdAt: Date.now(),

@@ -256,9 +256,11 @@
         "info"
       );
 
-      // 使用短消息启动 + 轮询结果，彻底规避 MV3 Service Worker 长连接通道超时断开
+      // 使用短消息启动 + 轮询结果，附带 requestId 防止通信瞬态重试时重复创建聊天任务
+      const requestId = `req_${Date.now()}_${Math.random().toString(36).slice(2, 8)}`;
       const startResp = await this.sendRuntimeMessage({
         type: "START_CHAT_TASK",
+        requestId,
         bossName: rawJob.bossName || "",
         brandName: rawJob.brandName || "",
         jobName: rawJob.jobName || "",
