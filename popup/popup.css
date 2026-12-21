@@ -132,6 +132,10 @@ body {
   margin-bottom: 8px;
 }
 
+.actions.small-row {
+  grid-template-columns: repeat(3, 1fr);
+}
+
 .btn {
   padding: 9px 10px;
   border: 1px solid #cbd5e1;

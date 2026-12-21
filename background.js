@@ -4,9 +4,12 @@ const { STORAGE_KEYS, LIMITS, DEFAULT_CONFIG, Rules } = self.AutoApply;
 
 const ALARM_MORNING = "auto_apply_batch_morning";
 const ALARM_AFTERNOON = "auto_apply_batch_afternoon";
+const ALARM_REPLY_CHECK = "auto_apply_reply_check";
 const BOSS_JOBS_URL_PATTERN = "https://www.zhipin.com/web/geek/jobs*";
 const BOSS_CHAT_PAGE_URL = "https://www.zhipin.com/web/geek/chat";
 
+// 批次级保活复用聊天窗口状态（消除每个岗位开关窗 4~5s 的冷启动与 WebSocket 反复重连）
+let reusableChat = { windowId: null, tabId: null };
 let activeChatTabId = null;
 const chatTaskStore = new Map();
 let chatTaskSeq = 0;
@@ -36,11 +39,19 @@ function isRiskRedirectUrl(url) {
   return /\/web\/(user|passport)\/|verify\.html|verify-slider/i.test(String(url || ""));
 }
 
-// 串行队列锁，防止并发消息同时读写配额/状态导致竞态超投
+// 状态与配额串行锁
 let opQueue = Promise.resolve();
 function withLock(fn) {
   const next = opQueue.then(fn, fn);
   opQueue = next.catch(() => {});
+  return next;
+}
+
+// 聊天窗口操作互斥锁（防止顺路发消息与手动/定时巡检同时操作同一聊天窗口）
+let chatQueue = Promise.resolve();
+function withChatLock(fn) {
+  const next = chatQueue.then(fn, fn);
+  chatQueue = next.catch(() => {});
   return next;
 }
 
@@ -130,31 +141,48 @@ async function setRunState(patch) {
   return next;
 }
 
+async function scheduleReplyCheckAlarm(configArg) {
+  const config = configArg || (await getConfig());
+  await chrome.alarms.clear(ALARM_REPLY_CHECK);
+  if (!config.autoReplyResume || !config.autoReplyResume.enabled || !config.autoReplyResume.periodicScanEnabled) {
+    return;
+  }
+  const baseMin = Math.max(5, Number(config.autoReplyResume.periodicIntervalMin) || 15);
+  // 叠加 0 ~ 3 分钟随机抖动，避免机械等间隔轮询特征
+  const jitterMs = Math.floor(Math.random() * 3 * 60 * 1000);
+  chrome.alarms.create(ALARM_REPLY_CHECK, {
+    when: Date.now() + baseMin * 60 * 1000 + jitterMs
+  });
+}
+
 async function syncAlarms(configArg) {
   const config = configArg || (await getConfig());
   await chrome.alarms.clear(ALARM_MORNING);
   await chrome.alarms.clear(ALARM_AFTERNOON);
 
-  if (!config.schedule.enabled) return;
+  if (config.schedule.enabled) {
+    const jitterMin = (config.safety && config.safety.scheduleJitterMaxMin) || 0;
+    chrome.alarms.create(ALARM_MORNING, {
+      when: Rules.nextTriggerTimestamp(config.schedule.morningTime, new Date(), jitterMin)
+    });
+    chrome.alarms.create(ALARM_AFTERNOON, {
+      when: Rules.nextTriggerTimestamp(config.schedule.afternoonTime, new Date(), jitterMin)
+    });
+  }
 
-  // 加入 0 ~ scheduleJitterMaxMin 分钟随机启动抖动，消除每天精准准秒开跑的脚本特征
-  const jitterMin = (config.safety && config.safety.scheduleJitterMaxMin) || 0;
-  chrome.alarms.create(ALARM_MORNING, {
-    when: Rules.nextTriggerTimestamp(config.schedule.morningTime, new Date(), jitterMin)
-  });
-  chrome.alarms.create(ALARM_AFTERNOON, {
-    when: Rules.nextTriggerTimestamp(config.schedule.afternoonTime, new Date(), jitterMin)
-  });
+  await scheduleReplyCheckAlarm(config);
 }
 
 async function getAlarmSummary() {
-  const [m, a] = await Promise.all([
+  const [m, a, r] = await Promise.all([
     chrome.alarms.get(ALARM_MORNING),
-    chrome.alarms.get(ALARM_AFTERNOON)
+    chrome.alarms.get(ALARM_AFTERNOON),
+    chrome.alarms.get(ALARM_REPLY_CHECK)
   ]);
   return {
     morningScheduledTime: m ? m.scheduledTime : null,
-    afternoonScheduledTime: a ? a.scheduledTime : null
+    afternoonScheduledTime: a ? a.scheduledTime : null,
+    replyCheckScheduledTime: r ? r.scheduledTime : null
   };
 }
 
@@ -184,6 +212,300 @@ async function findTargetBossTab(preferredTabId) {
   return activeTab || tabs[0];
 }
 
+// ================================ 批次保活复用聊天窗口池 ================================
+
+async function closeReusableChatWindow() {
+  const winId = reusableChat.windowId;
+  reusableChat = { windowId: null, tabId: null };
+  activeChatTabId = null;
+  if (winId != null) {
+    await chrome.windows.remove(winId).catch(() => {});
+  }
+}
+
+async function waitForChatPage(tabId, timeoutMs = 18000) {
+  const deadline = Date.now() + timeoutMs;
+  while (Date.now() < deadline) {
+    try {
+      const tab = await chrome.tabs.get(tabId);
+      if (tab && isRiskRedirectUrl(tab.url)) {
+        return { ready: false, riskDetected: true, reason: "聊天窗口跳转至安全验证/登录页 (verify.html)" };
+      }
+      const pong = await chrome.tabs.sendMessage(tabId, { type: "CHAT_PING" });
+      if (pong && pong.ok) return { ready: true, riskDetected: false };
+    } catch (_) {}
+    await Rules.sleep(250);
+  }
+  return { ready: false, riskDetected: true, reason: "聊天页超时未就绪（可能未登录或触发安全验证）" };
+}
+
+function sendChatMessageWithTimeout(tabId, payload, timeoutMs = 90000) {
+  return Promise.race([
+    chrome.tabs.sendMessage(tabId, payload).catch((e) => ({ ok: false, error: e.message || "消息发送失败" })),
+    Rules.sleep(timeoutMs).then(() => ({ ok: false, error: "聊天任务超时(90s)" }))
+  ]);
+}
+
+async function ensureReusableChatWindow() {
+  if (reusableChat.tabId != null && reusableChat.windowId != null) {
+    try {
+      const tab = await chrome.tabs.get(reusableChat.tabId);
+      if (tab && isRiskRedirectUrl(tab.url)) {
+        return { ok: false, riskDetected: true, error: "聊天窗口处于安全验证/登录页" };
+      }
+      if (tab && tab.url && tab.url.startsWith(BOSS_CHAT_PAGE_URL)) {
+        await chrome.windows.update(reusableChat.windowId, { focused: true }).catch(() => {});
+        const ping = await sendChatMessageWithTimeout(reusableChat.tabId, { type: "CHAT_PING" }, 2000);
+        if (ping && ping.ok) {
+          activeChatTabId = reusableChat.tabId;
+          return {
+            ok: true,
+            windowId: reusableChat.windowId,
+            tabId: reusableChat.tabId,
+            reused: true
+          };
+        }
+      }
+    } catch (_) {
+      // 旧窗口已被关闭或失效，准备重建
+    }
+    await closeReusableChatWindow();
+  }
+
+  let win;
+  try {
+    win = await chrome.windows.create({
+      url: BOSS_CHAT_PAGE_URL,
+      focused: true,
+      width: 1180,
+      height: 780,
+      top: 20,
+      left: 20
+    });
+  } catch (e) {
+    return { ok: false, error: `创建聊天窗口失败(${e.message || ""})` };
+  }
+
+  const tab = win && win.tabs && win.tabs[0];
+  if (!tab || !tab.id) {
+    if (win && win.id) await chrome.windows.remove(win.id).catch(() => {});
+    return { ok: false, error: "聊天窗口标签页创建失败" };
+  }
+
+  reusableChat = { windowId: win.id, tabId: tab.id };
+  activeChatTabId = tab.id;
+
+  const waitRes = await waitForChatPage(tab.id, 18000);
+  if (!waitRes.ready) {
+    await closeReusableChatWindow();
+    return {
+      ok: false,
+      error: waitRes.reason || "聊天页未就绪",
+      riskDetected: Boolean(waitRes.riskDetected)
+    };
+  }
+
+  return { ok: true, windowId: win.id, tabId: tab.id, reused: false };
+}
+
+async function runChatBatch(item) {
+  return withChatLock(async () => {
+    const winRes = await ensureReusableChatWindow();
+    if (!winRes.ok) {
+      return {
+        success: false,
+        error: winRes.error || "聊天窗口不可用",
+        riskDetected: Boolean(winRes.riskDetected)
+      };
+    }
+
+    const batchPayload = {
+      type: "DO_CHAT_BATCH",
+      tasks: Array.isArray(item.tasks) ? item.tasks : [],
+      bossName: item.bossName || "",
+      brandName: item.brandName || "",
+      jobName: item.jobName || "",
+      renderedGreetings: Array.isArray(item.renderedGreetings) ? item.renderedGreetings : null,
+      fastLookupMs: winRes.reused ? 1800 : 10000
+    };
+
+    let res = await sendChatMessageWithTimeout(winRes.tabId, batchPayload, 90000);
+
+    // 若复用已有窗口时 BOSS 前端未通过 WS 实时推送出刚添加的新联系人，执行一次同窗口缓存刷新兜底（免销毁重建窗口）
+    if (winRes.reused && res && res.sessionNotFound && !res.riskDetected) {
+      try {
+        await chrome.tabs.reload(winRes.tabId);
+        const waitAfterReload = await waitForChatPage(winRes.tabId, 15000);
+        if (!waitAfterReload.ready) {
+          return {
+            success: false,
+            error: waitAfterReload.reason || "刷新聊天页未就绪",
+            riskDetected: Boolean(waitAfterReload.riskDetected)
+          };
+        }
+        await chrome.windows.update(winRes.windowId, { focused: true }).catch(() => {});
+        res = await sendChatMessageWithTimeout(
+          winRes.tabId,
+          { ...batchPayload, fastLookupMs: 9000 },
+          90000
+        );
+      } catch (e) {
+        return { success: false, error: `刷新聊天页异常(${e.message || ""})` };
+      }
+    }
+
+    if (!res || typeof res !== "object") {
+      return { success: false, error: "聊天窗口未返回结果" };
+    }
+
+    return {
+      success: Boolean(res.success),
+      results: Array.isArray(res.results) ? res.results : [],
+      error: res.error || "",
+      riskDetected: Boolean(res.riskDetected)
+    };
+  });
+}
+
+// ================================ HR 回复巡检与自动补发简历 ================================
+
+async function persistReplyResumeResults(processedItems) {
+  if (!Array.isArray(processedItems) || processedItems.length === 0) return { sentAdded: 0 };
+
+  const stored = await chrome.storage.local.get([
+    STORAGE_KEYS.RESUME_SENT_KEYS,
+    STORAGE_KEYS.RESUME_REPLY_LOGS
+  ]);
+  const keySet = new Set(
+    Array.isArray(stored[STORAGE_KEYS.RESUME_SENT_KEYS]) ? stored[STORAGE_KEYS.RESUME_SENT_KEYS] : []
+  );
+  const logs = Array.isArray(stored[STORAGE_KEYS.RESUME_REPLY_LOGS])
+    ? stored[STORAGE_KEYS.RESUME_REPLY_LOGS]
+    : [];
+
+  let sentAdded = 0;
+  for (const item of processedItems) {
+    if (!item) continue;
+    const hrKey = item.hrResumeKey || Rules.buildHrResumeKey(item.bossName, item.brandName);
+    // 发送成功、历史已发过、或确认是婉拒回复的均记入幂等账本，防止后续反复点开同一会话
+    if (hrKey && (item.markHandled || item.sent)) {
+      keySet.add(hrKey);
+    }
+    if (item.sent) {
+      sentAdded += 1;
+    }
+    if (item.sent || item.action === "skipped_negative") {
+      logs.unshift({
+        time: new Date().toISOString(),
+        bossName: item.bossName || "",
+        brandName: item.brandName || "",
+        jobName: item.jobName || "",
+        replyPreview: String(item.replyPreview || "").slice(0, 60),
+        action: item.action || (item.sent ? "sent" : "skipped"),
+        detail: item.detail || ""
+      });
+    }
+  }
+
+  const keysArr = Array.from(keySet);
+  const trimmedKeys =
+    keysArr.length > LIMITS.MAX_RESUME_SENT_KEYS
+      ? keysArr.slice(keysArr.length - LIMITS.MAX_RESUME_SENT_KEYS)
+      : keysArr;
+
+  await chrome.storage.local.set({
+    [STORAGE_KEYS.RESUME_SENT_KEYS]: trimmedKeys,
+    [STORAGE_KEYS.RESUME_REPLY_LOGS]: logs.slice(0, LIMITS.MAX_RESUME_REPLY_LOGS)
+  });
+
+  if (sentAdded > 0) {
+    await broadcastToBossJobsTabs({
+      type: "REPLY_RESUME_UPDATED",
+      resumeSentCount: trimmedKeys.length,
+      recentReplyLogs: logs.slice(0, 5)
+    });
+  }
+
+  return { sentAdded, totalTracked: trimmedKeys.length };
+}
+
+async function runReplyResumeScan({ triggerSource = "manual", keepWindowOpen = false, maxCount = null } = {}) {
+  return withChatLock(async () => {
+    const [config, runState, stored] = await Promise.all([
+      getConfig(),
+      getRunState(),
+      chrome.storage.local.get(STORAGE_KEYS.RESUME_SENT_KEYS)
+    ]);
+
+    if (runState.riskLocked && !config.dryRun) {
+      return { ok: false, reason: "账号处于风控熔断锁定中，已跳过回复巡检" };
+    }
+
+    const winRes = await ensureReusableChatWindow();
+    if (!winRes.ok) {
+      if (winRes.riskDetected) {
+        await withLock(() =>
+          stopRun("风控熔断锁定：巡检聊天页触发验证", winRes.error || "聊天页触发安全验证", true)
+        );
+      }
+      return { ok: false, reason: winRes.error || "无法打开聊天页巡检" };
+    }
+
+    try {
+      // 若是待机期复用了很久前的旧窗口，先滚顶检查；由 content 端直接扫实时未读红点
+      const sentKeys = Array.isArray(stored[STORAGE_KEYS.RESUME_SENT_KEYS])
+        ? stored[STORAGE_KEYS.RESUME_SENT_KEYS]
+        : [];
+      const limit = maxCount || (config.autoReplyResume && config.autoReplyResume.maxProcessPerScan) || 5;
+
+      const scanRes = await sendChatMessageWithTimeout(
+        winRes.tabId,
+        {
+          type: "SCAN_UNREAD_AND_SEND_RESUME",
+          dryRun: Boolean(config.dryRun),
+          maxProcess: limit,
+          triggerSource,
+          sentKeys
+        },
+        90000
+      );
+
+      if (!scanRes || !scanRes.ok) {
+        if (scanRes && scanRes.riskDetected) {
+          await withLock(() =>
+            stopRun("风控熔断锁定：巡检回复时检测到验证", scanRes.error || "聊天页触发安全验证", true)
+          );
+        }
+        return {
+          ok: false,
+          reason: (scanRes && scanRes.error) || "未读回复巡检失败",
+          riskDetected: Boolean(scanRes && scanRes.riskDetected)
+        };
+      }
+
+      if (!config.dryRun && Array.isArray(scanRes.items) && scanRes.items.length > 0) {
+        await persistReplyResumeResults(scanRes.items);
+      }
+
+      return {
+        ok: true,
+        dryRun: Boolean(config.dryRun),
+        unreadFound: scanRes.unreadFound || 0,
+        sentCount: scanRes.sentCount || 0,
+        skippedCount: scanRes.skippedCount || 0,
+        items: scanRes.items || []
+      };
+    } finally {
+      const latestRun = await getRunState();
+      if (!keepWindowOpen && !latestRun.running) {
+        await closeReusableChatWindow();
+      }
+    }
+  });
+}
+
+// ================================ 投递批次控制 ================================
+
 async function stopRun(reasonText, alertText = "", lockForRisk = false) {
   const prev = await getRunState();
   const next = await setRunState({
@@ -199,6 +521,7 @@ async function stopRun(reasonText, alertText = "", lockForRisk = false) {
       .catch(() => {});
   }
   await broadcastToBossJobsTabs({ type: "STOP_RUN", reason: reasonText });
+  await closeReusableChatWindow();
   return next;
 }
 
@@ -210,7 +533,6 @@ async function startBatchRun({ preferredBatch = null, preferredTabId = null, tri
     getHourlyUsed()
   ]);
 
-  // 1. 风控熔断锁守卫：上一次因验证码/风控/异常停机后，必须人工解除锁定才允许再次启动（尤其防止下午定时闹钟盲目硬跑）
   if (runState.riskLocked && !config.dryRun) {
     const reason = "账号处于风控熔断锁定中：请先人工确认页面正常无验证，并在面板点击「解除风控锁定」后再启动";
     if (triggerSource === "alarm") {
@@ -219,7 +541,6 @@ async function startBatchRun({ preferredBatch = null, preferredTabId = null, tri
     return { ok: false, reason, riskLocked: true };
   }
 
-  // 2. 定时触发活跃时段与周末静默校验
   if (triggerSource === "alarm" && !config.dryRun) {
     const activeCheck = Rules.isWithinActiveWindow(config);
     if (!activeCheck.allowed) {
@@ -234,7 +555,6 @@ async function startBatchRun({ preferredBatch = null, preferredTabId = null, tri
 
   const batch = Rules.resolveBatchName(config, stats, preferredBatch);
 
-  // 3. 配额守卫（批次上限 + 150 日上限 + 近 1 小时安全上限）
   if (!config.dryRun) {
     const quota = Rules.computeQuotaStatus(stats, config, batch, hourlyUsed);
     if (!quota.allowed) {
@@ -308,121 +628,6 @@ async function startBatchRun({ preferredBatch = null, preferredTabId = null, tri
   }
 }
 
-// ================================ 独立聚焦窗口串行发送 ================================
-
-async function waitForChatPage(tabId, timeoutMs = 20000) {
-  const deadline = Date.now() + timeoutMs;
-  while (Date.now() < deadline) {
-    let tab;
-    try {
-      tab = await chrome.tabs.get(tabId);
-    } catch (_) {
-      return { ready: false, riskDetected: false, reason: "聊天窗口已提前关闭" };
-    }
-    if (tab && isRiskRedirectUrl(tab.url)) {
-      return { ready: false, riskDetected: true, reason: "聊天窗口跳转至安全验证/登录页 (verify.html)" };
-    }
-    try {
-      const pong = await chrome.tabs.sendMessage(tabId, { type: "CHAT_PING" });
-      if (pong && pong.ok) return { ready: true, riskDetected: false };
-    } catch (_) {}
-    await Rules.sleep(650);
-  }
-  return { ready: false, riskDetected: true, reason: "聊天页超时未就绪（可能未登录或触发安全验证）" };
-}
-
-function sendChatTaskWithTimeout(tabId, payload, timeoutMs = 60000) {
-  return Promise.race([
-    chrome.tabs.sendMessage(tabId, payload).catch((e) => ({ ok: false, error: (e && e.message) || "消息发送失败" })),
-    Rules.sleep(timeoutMs).then(() => ({ ok: false, error: `聊天任务超时(${Math.round(timeoutMs / 1000)}s)` }))
-  ]);
-}
-
-async function runChatBatch(item) {
-  const stopKeepAlive = startKeepAlive();
-  let win;
-  try {
-    try {
-      win = await chrome.windows.create({
-        url: BOSS_CHAT_PAGE_URL,
-        focused: true,
-        width: 1200,
-        height: 800,
-        top: 0,
-        left: 0
-      });
-    } catch (e) {
-      return { success: false, error: `创建聊天窗口失败(${(e && e.message) || ""})` };
-    }
-
-    const tab = win && win.tabs && win.tabs[0];
-    if (!tab || !tab.id) {
-      if (win && win.id) chrome.windows.remove(win.id).catch(() => {});
-      return { success: false, error: "聊天窗口标签页创建失败" };
-    }
-
-    activeChatTabId = tab.id;
-    try {
-      const waitRes = await waitForChatPage(tab.id, 20000);
-      if (!waitRes.ready) {
-        return {
-          success: false,
-          error: waitRes.reason || "聊天页未就绪",
-          riskDetected: Boolean(waitRes.riskDetected)
-        };
-      }
-
-      const results = [];
-      let allOk = true;
-      let riskDetected = false;
-      for (const kind of item.tasks || []) {
-        const runState = await getRunState();
-        if (!runState.running) {
-          results.push(`${kind}:已中止`);
-          allOk = false;
-          break;
-        }
-
-        // 检查聊天窗口是否已被意外关闭
-        try {
-          await chrome.tabs.get(tab.id);
-        } catch (_) {
-          results.push(`${kind}:失败(聊天窗口已关闭)`);
-          allOk = false;
-          break;
-        }
-
-        const payload = {
-          type: "DO_CHAT_TASK",
-          kind,
-          bossName: item.bossName || "",
-          brandName: item.brandName || "",
-          jobName: item.jobName || "",
-          renderedGreetings: Array.isArray(item.renderedGreetings) ? item.renderedGreetings : null
-        };
-        const res = await sendChatTaskWithTimeout(tab.id, payload, 60000);
-        const ok = Boolean(res && res.ok);
-        if (!ok) allOk = false;
-        if (res && res.riskDetected) {
-          riskDetected = true;
-          results.push(`${kind}:风控拦截(${res.error || "安全验证"})`);
-          break;
-        }
-        results.push(`${kind}:${ok ? "成功" : `失败(${(res && res.error) || "未知原因"})`}`);
-        await Rules.sleep(Rules.randomInt(900, 1600));
-      }
-      return { success: allOk, results, riskDetected };
-    } finally {
-      activeChatTabId = null;
-      // 发送完毕短暂停留，避免窗口毫秒级闪现关闭
-      await Rules.sleep(Rules.randomInt(700, 1400));
-      if (win && win.id) chrome.windows.remove(win.id).catch(() => {});
-    }
-  } finally {
-    stopKeepAlive();
-  }
-}
-
 function startAsyncChatTask(item) {
   cleanupOldChatTasks();
   chatTaskSeq += 1;
@@ -454,7 +659,6 @@ function startAsyncChatTask(item) {
 
   return taskId;
 }
-
 // ================================ 生命周期事件 ================================
 
 chrome.runtime.onInstalled.addListener(async () => {
@@ -467,12 +671,25 @@ chrome.runtime.onInstalled.addListener(async () => {
 });
 
 chrome.runtime.onStartup.addListener(async () => {
+  reusableChat = { windowId: null, tabId: null };
+  activeChatTabId = null;
   await getTodayStats();
   await setRunState({ running: false, activeTabId: null, statusText: "待机中" });
   await syncAlarms();
 });
 
+chrome.windows.onRemoved.addListener((windowId) => {
+  if (reusableChat.windowId === windowId) {
+    reusableChat = { windowId: null, tabId: null };
+    activeChatTabId = null;
+  }
+});
+
 chrome.tabs.onRemoved.addListener(async (tabId) => {
+  if (reusableChat.tabId === tabId) {
+    reusableChat = { windowId: null, tabId: null };
+    activeChatTabId = null;
+  }
   const runState = await getRunState();
   if (runState.running && runState.activeTabId === tabId) {
     await setRunState({
@@ -480,16 +697,15 @@ chrome.tabs.onRemoved.addListener(async (tabId) => {
       activeTabId: null,
       statusText: "运行标签页已关闭，任务停止"
     });
+    await closeReusableChatWindow();
   }
 });
 
-// 实时监听页面跳转到 BOSS 安全验证/登录页（如 /web/passport/zp/verify.html），立即停机并加风控锁
 chrome.tabs.onUpdated.addListener(async (tabId, changeInfo, tab) => {
   const url = changeInfo.url || (tab && tab.url) || "";
   if (!url || !isRiskRedirectUrl(url)) return;
   const runState = await getRunState();
-  if (!runState.running) return;
-  if (tabId === runState.activeTabId || tabId === activeChatTabId) {
+  if (tabId === runState.activeTabId || tabId === activeChatTabId || tabId === reusableChat.tabId) {
     await withLock(() =>
       stopRun(
         "风控熔断锁定：检测到跳转安全验证页",
@@ -501,15 +717,33 @@ chrome.tabs.onUpdated.addListener(async (tabId, changeInfo, tab) => {
 });
 
 chrome.alarms.onAlarm.addListener(async (alarm) => {
-  if (alarm.name !== ALARM_MORNING && alarm.name !== ALARM_AFTERNOON) return;
-  await syncAlarms();
-  const batch = alarm.name === ALARM_MORNING ? "morning" : "afternoon";
-  await withLock(() =>
-    startBatchRun({
-      preferredBatch: batch,
-      triggerSource: "alarm"
-    })
-  );
+  if (alarm.name === ALARM_MORNING || alarm.name === ALARM_AFTERNOON) {
+    await syncAlarms();
+    const batch = alarm.name === ALARM_MORNING ? "morning" : "afternoon";
+    await withLock(() =>
+      startBatchRun({
+        preferredBatch: batch,
+        triggerSource: "alarm"
+      })
+    );
+    return;
+  }
+
+  if (alarm.name === ALARM_REPLY_CHECK) {
+    const config = await getConfig();
+    await scheduleReplyCheckAlarm(config);
+    if (config.dryRun || !config.autoReplyResume || !config.autoReplyResume.enabled) return;
+    const runState = await getRunState();
+    // 海投正在运行时由复用窗口顺路巡检，定时巡检自动让路不抢窗口
+    if (runState.running || runState.riskLocked) return;
+    const activeCheck = Rules.isWithinActiveWindow(config);
+    if (!activeCheck.allowed) return;
+    await runReplyResumeScan({
+      triggerSource: "alarm",
+      keepWindowOpen: false,
+      maxCount: config.autoReplyResume.maxProcessPerScan
+    });
+  }
 });
 
 // ================================ 消息路由 ================================
@@ -526,10 +760,15 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
           chrome.storage.local.get([
             STORAGE_KEYS.APPLIED_KEYS,
             STORAGE_KEYS.APPLY_LOGS,
-            STORAGE_KEYS.IMAGE_RESUMES
+            STORAGE_KEYS.IMAGE_RESUMES,
+            STORAGE_KEYS.RESUME_SENT_KEYS,
+            STORAGE_KEYS.RESUME_REPLY_LOGS
           ])
         ]);
         const logs = Array.isArray(extra[STORAGE_KEYS.APPLY_LOGS]) ? extra[STORAGE_KEYS.APPLY_LOGS] : [];
+        const replyLogs = Array.isArray(extra[STORAGE_KEYS.RESUME_REPLY_LOGS])
+          ? extra[STORAGE_KEYS.RESUME_REPLY_LOGS]
+          : [];
         const hourlyUsed = Rules.computeHourlyUsed(logs);
         sendResponse({
           ok: true,
@@ -544,7 +783,11 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
           logCount: logs.length,
           imageResumeCount: Array.isArray(extra[STORAGE_KEYS.IMAGE_RESUMES])
             ? extra[STORAGE_KEYS.IMAGE_RESUMES].length
-            : 0
+            : 0,
+          resumeSentCount: Array.isArray(extra[STORAGE_KEYS.RESUME_SENT_KEYS])
+            ? extra[STORAGE_KEYS.RESUME_SENT_KEYS].length
+            : 0,
+          recentReplyLogs: replyLogs.slice(0, 5)
         });
         break;
       }
@@ -744,6 +987,17 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
         break;
       }
 
+      case "SCAN_REPLIES_NOW": {
+        const runState = await getRunState();
+        const res = await runReplyResumeScan({
+          triggerSource: msg.triggerSource || "manual",
+          keepWindowOpen: Boolean(msg.keepWindowOpen || runState.running),
+          maxCount: msg.maxCount || null
+        });
+        sendResponse(res);
+        break;
+      }
+
       case "PAUSE_FOR_RISK": {
         const alertMsg = msg.reason || "检测到登录弹窗、安全验证或异常响应，已自动熔断锁定";
         await withLock(() => stopRun("风控熔断锁定：请人工确认后再解锁", alertMsg, true));
@@ -753,13 +1007,14 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
 
       case "RUN_FINISHED": {
         const reason = msg.reason || "本轮列表处理完成";
-        await withLock(() =>
-          setRunState({
+        await withLock(async () => {
+          await setRunState({
             running: false,
             activeTabId: null,
             statusText: reason
-          })
-        );
+          });
+          await closeReusableChatWindow();
+        });
         sendResponse({ ok: true });
         break;
       }
@@ -773,6 +1028,17 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
       case "CLEAR_APPLIED_KEYS": {
         await withLock(async () => {
           await chrome.storage.local.set({ [STORAGE_KEYS.APPLIED_KEYS]: [] });
+        });
+        sendResponse({ ok: true });
+        break;
+      }
+
+      case "CLEAR_RESUME_SENT_KEYS": {
+        await withLock(async () => {
+          await chrome.storage.local.set({
+            [STORAGE_KEYS.RESUME_SENT_KEYS]: [],
+            [STORAGE_KEYS.RESUME_REPLY_LOGS]: []
+          });
         });
         sendResponse({ ok: true });
         break;

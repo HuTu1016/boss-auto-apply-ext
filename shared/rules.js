@@ -4,6 +4,16 @@
   const ns = global.AutoApply || (global.AutoApply = {});
   const { DEFAULT_CONFIG, DEFAULT_GREETINGS, HR_BLOCKED_TAGS } = ns;
 
+  const VALID_REPLY_RESUME_MODES = ["attachment_first", "attachment_only", "image_only", "both"];
+
+  // HR 婉拒/负面回复正则：命中时严禁自动发简历，避免尴尬与被举报机器人
+  const NEGATIVE_REPLY_REGEX =
+    /不合适|不太合适|不太匹配|不匹配|暂不考虑|不太符合|条件不符|学历不符|年限不符|经验不符|已经招到|已招到|已招满|招满了|停止招聘|暂停招聘|岗位已关|抱歉.*(?:未能|无法|不)|不好意思.*(?:不合适|不符|招满)|祝(?:您|你)早日找到/;
+
+  // HR 明确索要简历或积极沟通特征（用于日志标注优先级）
+  const REQUEST_RESUME_REGEX =
+    /发(?:一份|下|一下|个)?简历|简历发(?:我|一下|来看看)|看(?:一下|下|看)(?:您的|你的)?简历|想要一份您的附件简历|想查看您的附件简历|附件简历|作品集/;
+
   function isValidDate(d) {
     return d != null && typeof d.getTime === "function" && !Number.isNaN(d.getTime());
   }
@@ -74,6 +84,9 @@
     const rawSched = raw.schedule && typeof raw.schedule === "object" ? raw.schedule : {};
     const rawPacing = raw.pacing && typeof raw.pacing === "object" ? raw.pacing : {};
     const rawSafety = raw.safety && typeof raw.safety === "object" ? raw.safety : {};
+    const rawReply =
+      raw.autoReplyResume && typeof raw.autoReplyResume === "object" ? raw.autoReplyResume : {};
+    const defReply = DEFAULT_CONFIG.autoReplyResume;
 
     let salaryMinK =
       raw.salaryMinK === "" || raw.salaryMinK === null
@@ -95,10 +108,10 @@
       salaryMaxK = tmp;
     }
 
-    const delayMinMs = clampNumber(rawPacing.delayMinMs, DEFAULT_CONFIG.pacing.delayMinMs, 3000, 120000);
+    const delayMinMs = clampNumber(rawPacing.delayMinMs, DEFAULT_CONFIG.pacing.delayMinMs, 4000, 120000);
     const delayMaxMs = Math.max(
       delayMinMs,
-      clampNumber(rawPacing.delayMaxMs, DEFAULT_CONFIG.pacing.delayMaxMs, 3000, 180000)
+      clampNumber(rawPacing.delayMaxMs, DEFAULT_CONFIG.pacing.delayMaxMs, 4000, 180000)
     );
     const microPauseEveryMin = clampNumber(
       rawPacing.microPauseEveryMin,
@@ -113,12 +126,12 @@
     const microPauseMinMs = clampNumber(
       rawPacing.microPauseMinMs,
       DEFAULT_CONFIG.pacing.microPauseMinMs,
-      10000,
+      8000,
       300000
     );
     const microPauseMaxMs = Math.max(
       microPauseMinMs,
-      clampNumber(rawPacing.microPauseMaxMs, DEFAULT_CONFIG.pacing.microPauseMaxMs, 10000, 600000)
+      clampNumber(rawPacing.microPauseMaxMs, DEFAULT_CONFIG.pacing.microPauseMaxMs, 8000, 600000)
     );
     const detailDelayMinMs = clampNumber(
       rawPacing.detailDelayMinMs,
@@ -134,18 +147,22 @@
     const preChatDelayMinMs = clampNumber(
       rawSafety.preChatDelayMinMs,
       DEFAULT_CONFIG.safety.preChatDelayMinMs,
-      800,
+      300,
       15000
     );
     const preChatDelayMaxMs = Math.max(
       preChatDelayMinMs,
-      clampNumber(rawSafety.preChatDelayMaxMs, DEFAULT_CONFIG.safety.preChatDelayMaxMs, 800, 20000)
+      clampNumber(rawSafety.preChatDelayMaxMs, DEFAULT_CONFIG.safety.preChatDelayMaxMs, 300, 20000)
     );
 
     const hrList =
       Array.isArray(raw.recruiterActivityStatus) && raw.recruiterActivityStatus.length > 0
         ? cleanStringArray(raw.recruiterActivityStatus)
         : [...DEFAULT_CONFIG.recruiterActivityStatus];
+
+    const replyMode = VALID_REPLY_RESUME_MODES.includes(rawReply.mode)
+      ? rawReply.mode
+      : defReply.mode;
 
     return {
       allowDirectDetailApi: Boolean(raw.allowDirectDetailApi),
@@ -181,6 +198,31 @@
       useAutoSendImageResume: Boolean(raw.useAutoSendImageResume),
       greetingsList: normalizeGreetings(raw.greetingsList),
 
+      autoReplyResume: {
+        enabled: rawReply.enabled !== undefined ? Boolean(rawReply.enabled) : defReply.enabled,
+        mode: replyMode,
+        autoAgreeRequestCard:
+          rawReply.autoAgreeRequestCard !== undefined
+            ? Boolean(rawReply.autoAgreeRequestCard)
+            : defReply.autoAgreeRequestCard,
+        skipNegativeReply:
+          rawReply.skipNegativeReply !== undefined
+            ? Boolean(rawReply.skipNegativeReply)
+            : defReply.skipNegativeReply,
+        piggybackEveryN: clampNumber(rawReply.piggybackEveryN, defReply.piggybackEveryN, 1, 20),
+        periodicScanEnabled:
+          rawReply.periodicScanEnabled !== undefined
+            ? Boolean(rawReply.periodicScanEnabled)
+            : defReply.periodicScanEnabled,
+        periodicIntervalMin: clampNumber(
+          rawReply.periodicIntervalMin,
+          defReply.periodicIntervalMin,
+          5,
+          120
+        ),
+        maxProcessPerScan: clampNumber(rawReply.maxProcessPerScan, defReply.maxProcessPerScan, 1, 20)
+      },
+
       schedule: {
         enabled: rawSched.enabled !== undefined ? Boolean(rawSched.enabled) : DEFAULT_CONFIG.schedule.enabled,
         morningTime: normalizeTimeStr(rawSched.morningTime, DEFAULT_CONFIG.schedule.morningTime),
@@ -202,7 +244,7 @@
       },
 
       safety: {
-        hourlyCap: clampNumber(rawSafety.hourlyCap, DEFAULT_CONFIG.safety.hourlyCap, 5, 120),
+        hourlyCap: clampNumber(rawSafety.hourlyCap, DEFAULT_CONFIG.safety.hourlyCap, 5, 150),
         scheduleJitterMaxMin: clampNumber(
           rawSafety.scheduleJitterMaxMin,
           DEFAULT_CONFIG.safety.scheduleJitterMaxMin,
@@ -230,7 +272,7 @@
         maxScrollRounds: clampNumber(
           rawSafety.maxScrollRounds,
           DEFAULT_CONFIG.safety.maxScrollRounds,
-          2,
+          1,
           20
         )
       },
@@ -360,6 +402,38 @@
     return { jobKey, hrKey, ctKey };
   }
 
+  /**
+   * 构建跨会话「HR 已回传简历」幂等去重 Key（确保每个招聘者最多只自动发 1 次简历）
+   */
+  function buildHrResumeKey(bossName, brandName, platform = "boss") {
+    const p = normalizeText(platform) || "boss";
+    const b = normalizeText(bossName);
+    const c = normalizeText(brandName);
+    if (!b && !c) return "";
+    return `${p}:resume_sent:${b}::${c}`;
+  }
+
+  /**
+   * 识别 HR 回复文本意图：
+   * - "empty": 无有效对方文本
+   * - "negative": 明确婉拒/不合适/停招（绝不自动发简历）
+   * - "request_resume": 明确索要简历
+   * - "positive": 正常回复或欢迎语，可安全自动发简历
+   */
+  function classifyHrReplyIntent(replyText) {
+    const clean = String(replyText || "").replace(/\s+/g, " ").trim();
+    if (!clean) {
+      return { intent: "empty", shouldSend: false, reason: "未检测到对方消息文本" };
+    }
+    if (NEGATIVE_REPLY_REGEX.test(clean)) {
+      return { intent: "negative", shouldSend: false, reason: "识别到婉拒/停招回复" };
+    }
+    if (REQUEST_RESUME_REGEX.test(clean)) {
+      return { intent: "request_resume", shouldSend: true, reason: "对方请求查看简历" };
+    }
+    return { intent: "positive", shouldSend: true, reason: "对方已回复" };
+  }
+
   function isDuplicateJob(job, appliedSet, dedupeByHr) {
     if (!appliedSet || appliedSet.size === 0) {
       return { duplicated: false, reason: "" };
@@ -480,22 +554,16 @@
 
   // ================================ 防封号安全校验与个性化话术 ================================
 
-  /**
-   * 扫描文本是否包含高危引流/站外联系方式（BOSS 封号头号诱因）
-   */
   function scanSensitiveContact(text) {
     const raw = String(text || "");
     const hits = [];
 
-    // 1. 11 位中国大陆手机号（兼容中间空格/横杠分隔）
     if (/(?:^|[^\d])1[3-9]\d[\s-]?\d{4}[\s-]?\d{4}(?:[^\d]|$)/.test(raw)) {
       hits.push("疑似手机号");
     }
-    // 2. 邮箱地址
     if (/[a-zA-Z0-9._%+-]+@[a-zA-Z0-9.-]+\.[a-zA-Z]{2,}/.test(raw)) {
       hits.push("邮箱地址");
     }
-    // 3. 微信 / QQ / 电话 / 二维码 / 谐音导流词
     const keywordRules = [
       { re: /微\s*信|v\s*信|威\s*信|维\s*信|(?<![a-zA-Z])vx(?![a-zA-Z])|(?<![a-zA-Z])wx(?![a-zA-Z])|wechat/i, label: "微信/VX导流词" },
       { re: /(?<![a-zA-Z])qq(?![a-zA-Z])|扣\s*扣|企鹅号/i, label: "QQ导流词" },
@@ -512,11 +580,6 @@
     };
   }
 
-  /**
-   * 渲染动态个性化话术：
-   * - 支持占位符：{boss} / {company} / {job}
-   * - 支持同义词变体：{您好|你好} -> 随机抽取其一，降低重复文本风控风险
-   */
   function renderGreetingTemplate(template, job, rng) {
     const rand = typeof rng === "function" ? rng : Math.random;
     const boss = String((job && job.bossName) || "").trim();
@@ -524,7 +587,6 @@
     const jobTitle = String((job && (job.jobName || job.title)) || "").trim() || "相关开发岗位";
 
     let out = String(template || "");
-    // 1. 先处理 {A|B|C} 变体语法（含 | 的花括号）
     out = out.replace(/\{([^{}]*\|[^{}]*)\}/g, (_m, inner) => {
       const parts = inner.split("|").map((s) => s.trim()).filter(Boolean);
       if (parts.length === 0) return "";
@@ -532,7 +594,6 @@
       return parts[idx];
     });
 
-    // 2. 替换岗位上下文变量
     out = out
       .replace(/\{boss\}/gi, boss ? ` ${boss}` : "")
       .replace(/\{company\}/gi, company)
@@ -572,7 +633,7 @@
     if (safety.skipWeekends) {
       const day = now.getDay();
       if (day === 0 || day === 6) {
-        return { allowed: false, reason: "已开启周末静默，周末跳过定时投递" };
+        return { allowed: false, reason: "已开启周末静默，周末跳过定时任务" };
       }
     }
 
@@ -627,7 +688,7 @@
         reason: `${isMorning ? "上午" : "下午"}批次已达上限 ${batchCap}`,
         remainingBatch: 0,
         remainingDaily: Math.max(0, sched.dailyCap - safeStats.total),
-        remainingHourly: Math.max(0, (safety.hourlyCap || 35) - (Number(hourlyUsed) || 0))
+        remainingHourly: Math.max(0, (safety.hourlyCap || 60) - (Number(hourlyUsed) || 0))
       };
     }
 
@@ -652,9 +713,6 @@
     };
   }
 
-  /**
-   * 计算下一次定时触发时间，支持附加 0 ~ jitterMaxMin 分钟的随机抖动，避免每天精准准秒触发
-   */
   function nextTriggerTimestamp(timeStr, nowDate, jitterMaxMin) {
     const [hh, mm] = normalizeTimeStr(timeStr, "10:30").split(":").map(Number);
     const now = isValidDate(nowDate) ? nowDate : new Date();
@@ -669,6 +727,19 @@
       return target.getTime() + extraMs;
     }
     return target.getTime();
+  }
+
+  /**
+   * 端到端节拍对齐：用目标总周期扣除聊天跟进已经流逝的时间，消除双倍等待浪费，
+   * 同时保留 minTailGapMs 的最低尾部安全缓冲。
+   */
+  function computeRemainingCycleWait(cycleStartMs, nowMs, targetCycleMs, minTailGapMs = 1500) {
+    const start = Number(cycleStartMs) || 0;
+    const now = Number(nowMs) || start;
+    const target = Math.max(0, Number(targetCycleMs) || 0);
+    const floor = Math.max(0, Number(minTailGapMs) || 0);
+    const elapsed = Math.max(0, now - start);
+    return Math.max(floor, target - elapsed);
   }
 
   function matchResumeByPosition(items, positionName, getName) {
@@ -716,9 +787,6 @@
     return Math.floor(Math.random() * (hi - lo + 1)) + lo;
   }
 
-  /**
-   * 拟人化三角分布随机延迟（更接近真实人类操作停顿分布，减少均匀分布机械特征）
-   */
   function humanRandomDelay(minMs, maxMs) {
     const lo = Math.min(Number(minMs) || 0, Number(maxMs) || 0);
     const hi = Math.max(Number(minMs) || 0, Number(maxMs) || 0);
@@ -728,13 +796,13 @@
   }
 
   /**
-   * 按文本字数估算拟人化打字/阅读准备时长（1200ms ~ 4800ms）
+   * 紧凑拟人输入准备时长（450ms ~ 1150ms，贴近真人粘贴/快捷短句发送节奏）
    */
   function estimateTypingDelayMs(text) {
     const len = String(text || "").trim().length;
-    const base = 1100 + Math.min(len, 100) * 32;
-    const jitter = randomInt(-250, 450);
-    return Math.max(1000, Math.min(4800, base + jitter));
+    const base = 420 + Math.min(len, 80) * 7;
+    const jitter = randomInt(-80, 160);
+    return Math.max(400, Math.min(1150, base + jitter));
   }
 
   function sleep(ms) {
@@ -749,6 +817,8 @@
     parseSalaryToK,
     matchSalary,
     buildJobKeys,
+    buildHrResumeKey,
+    classifyHrReplyIntent,
     isDuplicateJob,
     matchStaticJob,
     needsDetailForHrActivity,
@@ -760,6 +830,7 @@
     resolveBatchName,
     computeQuotaStatus,
     nextTriggerTimestamp,
+    computeRemainingCycleWait,
     matchResumeByPosition,
     buildCsv,
     randomInt,

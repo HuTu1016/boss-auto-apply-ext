@@ -18,9 +18,11 @@
     hourlySummary: document.getElementById("hourlySummary"),
     scheduleSummary: document.getElementById("scheduleSummary"),
     chatSummary: document.getElementById("chatSummary"),
+    replyResumeSummary: document.getElementById("replyResumeSummary"),
     metaSummary: document.getElementById("metaSummary"),
     dryRunToggle: document.getElementById("dryRunToggle"),
     toggleRunBtn: document.getElementById("toggleRunBtn"),
+    scanRepliesBtn: document.getElementById("scanRepliesBtn"),
     openJobsBtn: document.getElementById("openJobsBtn"),
     exportCsvBtn: document.getElementById("exportCsvBtn"),
     exportJsonBtn: document.getElementById("exportJsonBtn")
@@ -40,7 +42,16 @@
 
   function render() {
     if (!state) return;
-    const { config, stats, hourlyUsed, runState, appliedCount, logCount, imageResumeCount } = state;
+    const {
+      config,
+      stats,
+      hourlyUsed,
+      runState,
+      appliedCount,
+      logCount,
+      imageResumeCount,
+      resumeSentCount
+    } = state;
 
     els.statusText.textContent = runState.statusText || "待机中";
     if (runState.riskLocked || runState.alert) {
@@ -76,6 +87,11 @@
     if (config.useAutoSendImageResume) chatItems.push(`图片(${imageResumeCount}张)`);
     if (config.useAutoSendResume) chatItems.push("附件简历");
     els.chatSummary.textContent = chatItems.length ? chatItems.join(" + ") : "关闭";
+
+    const rr = config.autoReplyResume || {};
+    els.replyResumeSummary.textContent = rr.enabled
+      ? `开启 (已处理 ${resumeSentCount || 0} 人)`
+      : "已关闭";
 
     els.metaSummary.textContent = `${appliedCount || 0} 条 / ${logCount || 0} 条`;
     els.dryRunToggle.checked = Boolean(config.dryRun);
@@ -122,6 +138,28 @@
       }
     }
     await refresh();
+  });
+
+  els.scanRepliesBtn.addEventListener("click", async () => {
+    els.scanRepliesBtn.disabled = true;
+    els.scanRepliesBtn.textContent = "巡检中…";
+    try {
+      const res = await chrome.runtime.sendMessage({
+        type: "SCAN_REPLIES_NOW",
+        triggerSource: "manual"
+      });
+      await refresh();
+      if (res && res.ok) {
+        const prefix = res.dryRun ? "[试运行] " : "";
+        els.statusText.textContent = `${prefix}扫描候选 ${res.unreadFound || 0} 人，发送 ${res.sentCount || 0} 份简历`;
+      } else if (res && res.reason) {
+        els.alertText.textContent = res.reason;
+        els.alertBox.classList.remove("hidden");
+      }
+    } finally {
+      els.scanRepliesBtn.disabled = false;
+      els.scanRepliesBtn.textContent = "巡检回复发简历";
+    }
   });
 
   els.openJobsBtn.addEventListener("click", async () => {

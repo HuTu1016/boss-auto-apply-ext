@@ -56,7 +56,7 @@
     async interruptibleSleep(ms) {
       const end = Date.now() + Math.max(0, ms);
       while (this.isRunning && Date.now() < end) {
-        await Rules.sleep(Math.min(300, end - Date.now()));
+        await Rules.sleep(Math.min(250, end - Date.now()));
       }
     }
 
@@ -71,31 +71,69 @@
       return best;
     }
 
-    async scrollToLoadAllJobs(maxRounds) {
+    countReadyCandidates(jobsMap, config, appliedSet) {
+      const list = Object.values(jobsMap || {});
+      if (!list.length) return 0;
+      const seenHr = new Set();
+      let ready = 0;
+      for (const rawJob of list) {
+        const res = Rules.matchStaticJob({ ...rawJob, platform: "boss" }, config, appliedSet);
+        if (!res.pass) continue;
+        if (!config.allowDirectDetailApi && Rules.needsDetailForHrActivity(rawJob, config)) {
+          continue;
+        }
+        if (config.dedupeByHr) {
+          const hrKey = String(
+            rawJob.encryptBossId || `${rawJob.bossName || ""}-${rawJob.brandName || ""}`
+          ).toLowerCase();
+          if (hrKey && seenHr.has(hrKey)) continue;
+          if (hrKey) seenHr.add(hrKey);
+        }
+        ready += 1;
+      }
+      return ready;
+    }
+
+    async scrollToLoadAllJobs(config, appliedSet, targetNeeded) {
+      const maxRounds = Math.max(1, Number(config.safety && config.safety.maxScrollRounds) || 4);
       const target = this.getScrollTarget();
-      const cap = Math.max(2, Number(maxRounds) || 8);
       let stagnant = 0;
 
-      for (let round = 0; round < cap && stagnant < 3 && this.isRunning; round++) {
-        const before = Object.keys(BossApi.readCapturedJobsMap()).length;
+      // 首屏若已捕获足够本批配额的有效候选，直接免滚秒开投
+      const initialMap = BossApi.readCapturedJobsMap();
+      if (targetNeeded > 0 && this.countReadyCandidates(initialMap, config, appliedSet) >= targetNeeded) {
+        return Object.values(initialMap);
+      }
+
+      for (let round = 0; round < maxRounds && stagnant < 2 && this.isRunning; round++) {
+        const beforeMap = BossApi.readCapturedJobsMap();
+        const beforeCount = Object.keys(beforeMap).length;
         if (target) {
           target.scrollTop = target.scrollHeight;
         } else {
           window.scrollTo(0, document.body.scrollHeight);
         }
-        await this.interruptibleSleep(Rules.humanRandomDelay(1800, 3000));
-        const after = Object.keys(BossApi.readCapturedJobsMap()).length;
-        if (after === before) stagnant += 1;
-        else stagnant = 0;
+        await this.interruptibleSleep(Rules.humanRandomDelay(1000, 1550));
+        const afterMap = BossApi.readCapturedJobsMap();
+        const afterCount = Object.keys(afterMap).length;
+        if (afterCount === beforeCount) {
+          stagnant += 1;
+        } else {
+          stagnant = 0;
+        }
+
+        if (targetNeeded > 0 && this.countReadyCandidates(afterMap, config, appliedSet) >= targetNeeded) {
+          this.log(`已捕获足够本批配额的候选岗位（第 ${round + 1} 轮），提前结束预滚立即开投`, "info");
+          break;
+        }
       }
       return Object.values(BossApi.readCapturedJobsMap());
     }
 
-    // 返回原汁原味的 BOSS rawJob 对象数组，绝不混入任何扩展自定义字段
-    async loadRawJobs(config) {
-      const maxRounds = (config.safety && config.safety.maxScrollRounds) || 8;
-      this.log(`正在滚动加载当前页岗位（最多 ${maxRounds} 轮，0 DOM 侵入）…`, "info");
-      let rawJobs = await this.scrollToLoadAllJobs(maxRounds);
+    async loadRawJobs(config, appliedSet, targetNeeded) {
+      const maxRounds = (config.safety && config.safety.maxScrollRounds) || 4;
+      this.log(`正在快速预载岗位（最多 ${maxRounds} 轮，够配额即停）…`, "info");
+      let rawJobs = await this.scrollToLoadAllJobs(config, appliedSet, targetNeeded);
       if (!this.isRunning) return [];
 
       if (rawJobs.length === 0) {
@@ -109,7 +147,7 @@
             }
             rawJobs.push(...res.jobs);
             if (!res.hasMore) break;
-            await this.interruptibleSleep(Rules.humanRandomDelay(1800, 3000));
+            await this.interruptibleSleep(Rules.humanRandomDelay(1200, 2000));
           } catch (err) {
             this.log(`列表接口请求异常：${err.message}`, "error");
             break;
@@ -214,7 +252,7 @@
         .filter(Boolean);
 
       this.log(
-        `独立窗口发送：${tasks.map((k) => KIND_LABEL[k] || k).join(" + ")} → ${rawJob.brandName || ""} ${rawJob.bossName || ""}`,
+        `复用窗口快发：${tasks.map((k) => KIND_LABEL[k] || k).join(" + ")} → ${rawJob.brandName || ""} ${rawJob.bossName || ""}`,
         "info"
       );
 
@@ -291,6 +329,40 @@
       };
     }
 
+    logReplyScanSummary(scanRes, prefixLabel = "顺路巡检回复") {
+      if (!scanRes || !scanRes.ok) {
+        if (scanRes && scanRes.reason) {
+          this.log(`[${prefixLabel}] ${scanRes.reason}`, "warn");
+        }
+        return;
+      }
+      const items = Array.isArray(scanRes.items) ? scanRes.items : [];
+      for (const item of items) {
+        const who = `${item.brandName || "未知公司"} · ${item.bossName || "HR"}`;
+        const quote = item.replyPreview ? `｜对方: "${item.replyPreview.slice(0, 26)}"` : "";
+        if (item.sent || item.action === "dryrun_hit") {
+          this.log(`[自动回传简历] ${who} → ${item.detail}${quote}`, "success");
+        } else if (item.action === "skipped_negative") {
+          this.log(`[跳过婉拒回复] ${who}（${item.detail}）${quote}`, "warn");
+        }
+      }
+      if (prefixLabel === "手动巡检回复" && items.length === 0) {
+        this.log("[手动巡检回复] 暂无待回传简历的新回复会话", "info");
+      }
+    }
+
+    async scanRepliesManual() {
+      this.log("[手动巡检回复] 正在打开聊天窗口检查 HR 新回复并自动发简历…", "info");
+      const res = await chrome.runtime.sendMessage({
+        type: "SCAN_REPLIES_NOW",
+        triggerSource: "manual",
+        keepWindowOpen: this.isRunning,
+        maxCount: 6
+      });
+      this.logReplyScanSummary(res, "手动巡检回复");
+      return res;
+    }
+
     async triggerRiskStop(reason) {
       this.log(`风控熔断停止：${reason}`, "error");
       this.isRunning = false;
@@ -362,8 +434,22 @@
       const appliedResp = await this.sendRuntimeMessage({ type: "GET_APPLIED_KEYS" });
       const appliedSet = new Set((appliedResp && appliedResp.appliedKeys) || []);
 
+      const quotaPreview = Rules.computeQuotaStatus(
+        status.stats,
+        config,
+        this.activeBatch,
+        status.hourlyUsed || 0
+      );
+      const targetNeeded = config.dryRun
+        ? 0
+        : Math.min(
+            quotaPreview.remainingBatch || 60,
+            quotaPreview.remainingDaily || 120,
+            quotaPreview.remainingHourly || 60
+          );
+
       const batchText = this.activeBatch === "morning" ? "上午批次" : "下午批次";
-      const modeText = config.dryRun ? "试运行(0接口请求)" : "正式投递(纯净原生链路)";
+      const modeText = config.dryRun ? "试运行(0接口请求)" : "正式投递(保活聊天窗+节拍对齐)";
       this.log(
         `启动成功 [${triggerSource === "alarm" ? "定时" : "手动"} · ${batchText} · ${modeText} · 近1h ${status.hourlyUsed || 0}/${config.safety.hourlyCap}]`,
         "info"
@@ -375,7 +461,7 @@
         return;
       }
 
-      const rawJobs = await this.loadRawJobs(config);
+      const rawJobs = await this.loadRawJobs(config, appliedSet, targetNeeded);
       if (!this.isRunning) return;
 
       if (rawJobs.length === 0) {
@@ -466,12 +552,16 @@
         return;
       }
 
-      // 阶段 3：正式投递循环（完全对齐 E:\1.4.0_0 零假点击原生接口 + 防风控节拍与熔断）
+      // 阶段 3：正式投递循环（保活聊天窗复用 + 端到端节拍扣除对齐 + 顺路巡检回复自动发简历）
       let appliedSincePause = 0;
       let nextPauseAt = Rules.randomInt(
         config.pacing.microPauseEveryMin,
         config.pacing.microPauseEveryMax
       );
+      const piggybackEvery =
+        config.autoReplyResume && config.autoReplyResume.enabled
+          ? Math.max(1, Number(config.autoReplyResume.piggybackEveryN) || 3)
+          : 0;
 
       for (let i = 0; i < candidates.length; i++) {
         if (!this.isRunning) return;
@@ -494,7 +584,6 @@
         const rawJob = candidates[i];
         const titleLabel = `${rawJob.brandName || "未知公司"} · ${rawJob.jobName || "未知岗位"} (${rawJob.salaryDesc || "-"})`;
 
-        // 3.1 HR 活跃度判定：默认只用列表自带 bossOnline（0 次调 detail.json，避免 code:37）
         let activeTimeDesc = rawJob.bossOnline ? "在线" : "";
         if (Rules.needsDetailForHrActivity(rawJob, config)) {
           if (!config.allowDirectDetailApi) {
@@ -537,7 +626,9 @@
           continue;
         }
 
-        // 3.2 发起纯净原生沟通请求（100% 原始 rawJob，0 假点击事件、0 自定义污染字段）
+        // 记录本岗位完整周期起点（用于后续扣除聊天已流逝时间）
+        const cycleStartAt = Date.now();
+
         let applyRes;
         try {
           applyRes = await BossApi.applyJob(rawJob);
@@ -561,7 +652,7 @@
           return;
         }
 
-        // 3.3 投递成功：独立聚焦窗口串行发个性化多段自我介绍 / 附件简历 / 图片简历
+        // 复用保活聊天窗快速发送多段自我介绍（可选首投简历）
         let chatSummary = "";
         let chatOk = true;
         let chatRisk = false;
@@ -596,7 +687,7 @@
         this.emit("progress", this.progress);
 
         this.log(
-          `投递成功：${titleLabel}${chatSummary ? `（${chatSummary}）` : ""}`,
+          `投递成功(#${this.progress.applied})：${titleLabel}${chatSummary ? `（${chatSummary}）` : ""}`,
           chatOk ? "success" : "warn"
         );
 
@@ -605,7 +696,32 @@
           return;
         }
 
+        // 顺路巡检未读 HR 回复并自动补发简历（复用同一个已打开的聊天窗，0 额外开窗开销）
+        if (piggybackEvery > 0 && this.progress.applied % piggybackEvery === 0 && this.isRunning) {
+          const scanRes = await chrome.runtime.sendMessage({
+            type: "SCAN_REPLIES_NOW",
+            triggerSource: "piggyback",
+            keepWindowOpen: true,
+            maxCount: 3
+          });
+          if (scanRes && scanRes.riskDetected) {
+            await this.triggerRiskStop(`顺路巡检回复触发验证：${scanRes.reason || "安全验证"}`);
+            return;
+          }
+          this.logReplyScanSummary(scanRes, "顺路巡检回复");
+        }
+
         if (rec && rec.shouldStop) {
+          // 达到配额收尾前若开启了回复自动发简历，顺手做最后一次未读巡检
+          if (piggybackEvery > 0) {
+            const finalScan = await chrome.runtime.sendMessage({
+              type: "SCAN_REPLIES_NOW",
+              triggerSource: "piggyback",
+              keepWindowOpen: false,
+              maxCount: 4
+            });
+            this.logReplyScanSummary(finalScan, "收尾巡检回复");
+          }
           this.log(`已自动停止：${rec.reason || "达到小时/批次/每日配额上限"}`, "warn");
           this.isRunning = false;
           this.emit("state", { running: false });
@@ -614,15 +730,21 @@
 
         if (!this.isRunning) return;
 
-        // 3.4 拟人化三角分布随机间隔 + 周期长歇
+        // 端到端节拍对齐（自动扣除聊天与顺路巡检已流逝耗时，杜绝双倍等待）
         appliedSincePause += 1;
         if (appliedSincePause >= nextPauseAt) {
-          const pauseMs = Rules.humanRandomDelay(
+          const targetPauseMs = Rules.humanRandomDelay(
             config.pacing.microPauseMinMs,
             config.pacing.microPauseMaxMs
           );
+          const remainPauseMs = Rules.computeRemainingCycleWait(
+            cycleStartAt,
+            Date.now(),
+            targetPauseMs,
+            3000
+          );
           this.log(
-            `已连续沟通 ${appliedSincePause} 个，拟人化长歇 ${(pauseMs / 1000).toFixed(1)} 秒…`,
+            `已连续沟通 ${appliedSincePause} 个，拟人轻休 ${(remainPauseMs / 1000).toFixed(1)} 秒…`,
             "info"
           );
           appliedSincePause = 0;
@@ -630,12 +752,32 @@
             config.pacing.microPauseEveryMin,
             config.pacing.microPauseEveryMax
           );
-          await this.interruptibleSleep(pauseMs);
+          await this.interruptibleSleep(remainPauseMs);
         } else {
-          const waitMs = Rules.humanRandomDelay(config.pacing.delayMinMs, config.pacing.delayMaxMs);
-          this.log(`防风控停顿 ${(waitMs / 1000).toFixed(1)} 秒后处理下一岗位…`, "info");
-          await this.interruptibleSleep(waitMs);
+          const targetCycleMs = Rules.humanRandomDelay(
+            config.pacing.delayMinMs,
+            config.pacing.delayMaxMs
+          );
+          const nowMs = Date.now();
+          const elapsedSec = ((nowMs - cycleStartAt) / 1000).toFixed(1);
+          const remainMs = Rules.computeRemainingCycleWait(cycleStartAt, nowMs, targetCycleMs, 1500);
+          this.log(
+            `节拍对齐：本岗已耗 ${elapsedSec}s，补休 ${(remainMs / 1000).toFixed(1)}s（目标周期 ${(targetCycleMs / 1000).toFixed(1)}s）…`,
+            "info"
+          );
+          await this.interruptibleSleep(remainMs);
         }
+      }
+
+      // 列表全部跑完关窗前，顺手扫最后一次刚秒回的 HR
+      if (piggybackEvery > 0 && this.isRunning) {
+        const tailScan = await chrome.runtime.sendMessage({
+          type: "SCAN_REPLIES_NOW",
+          triggerSource: "piggyback",
+          keepWindowOpen: false,
+          maxCount: 4
+        });
+        this.logReplyScanSummary(tailScan, "收尾巡检回复");
       }
 
       const finishMsg = `本轮列表处理完成：共成功沟通 ${this.progress.applied} 个岗位`;
@@ -670,6 +812,10 @@
         }
         if (msg.type === "RUN_STATE_UPDATED") {
           this.emit("run_state_updated", msg.runState);
+          return false;
+        }
+        if (msg.type === "REPLY_RESUME_UPDATED") {
+          this.emit("reply_resume_updated", msg);
           return false;
         }
         return false;

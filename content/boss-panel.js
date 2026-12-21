@@ -9,7 +9,7 @@
   let currentHourlyUsed = 0;
   let currentRunState = { running: false, statusText: "待机中", alert: "", dryRun: true, riskLocked: false };
   let currentImageResumes = [];
-  let metaCounts = { appliedCount: 0, logCount: 0 };
+  let metaCounts = { appliedCount: 0, logCount: 0, resumeSentCount: 0 };
   let panelEl = null;
   let miniBtnEl = null;
   let modalEl = null;
@@ -607,8 +607,11 @@
         : "不限";
     const sendParts = [];
     if (currentConfig.useAutoSendGreeting) sendParts.push(`自我介绍(${currentConfig.greetingsList.length}段)`);
-    if (currentConfig.useAutoSendImageResume) sendParts.push(`图片简历(${currentImageResumes.length}张)`);
-    if (currentConfig.useAutoSendResume) sendParts.push("附件简历");
+    if (currentConfig.useAutoSendImageResume) sendParts.push(`首投图(${currentImageResumes.length}张)`);
+    if (currentConfig.useAutoSendResume) sendParts.push("首投附件");
+
+    const replyEnabled = Boolean(currentConfig.autoReplyResume && currentConfig.autoReplyResume.enabled);
+    const replyLabel = replyEnabled ? `回复发简历:开(${metaCounts.resumeSentCount}人)` : "回复发简历:关";
 
     const hrModeLabel = currentConfig.allowDirectDetailApi
       ? "含详情查询"
@@ -616,9 +619,8 @@
       ? "HR不限(0详情)"
       : "仅在线(0详情)";
     summaryEl.textContent =
-      `${hrModeLabel} ｜ 关键词: ${kwText} ｜ 薪资: ${salText} ｜ ` +
-      `节拍: ${(currentConfig.pacing.delayMinMs / 1000).toFixed(0)}-${(currentConfig.pacing.delayMaxMs / 1000).toFixed(0)}s ｜ ` +
-      `发送: ${sendParts.length ? sendParts.join("+") : "关闭"}`;
+      `${hrModeLabel} ｜ 周期: ${(currentConfig.pacing.delayMinMs / 1000).toFixed(0)}-${(currentConfig.pacing.delayMaxMs / 1000).toFixed(0)}s(扣聊天) ｜ ` +
+      `${replyLabel} ｜ 关键词: ${kwText} ｜ 薪资: ${salText} ｜ 发送: ${sendParts.length ? sendParts.join("+") : "关闭"}`;
 
     dryChk.checked = Boolean(currentConfig.dryRun);
 
@@ -658,7 +660,8 @@
       currentRunState = statusResp.runState;
       metaCounts = {
         appliedCount: statusResp.appliedCount || 0,
-        logCount: statusResp.logCount || 0
+        logCount: statusResp.logCount || 0,
+        resumeSentCount: statusResp.resumeSentCount || 0
       };
     }
     if (imgResp && imgResp.ok) {
@@ -731,14 +734,15 @@
             <span>试运行模式（仅高亮筛选结果，不发沟通）</span>
           </label>
         </div>
-        <div class="aa-btn-row">
+        <div class="aa-btn-row" style="grid-template-columns:1.3fr 1fr 0.9fr;">
           <button type="button" class="aa-btn aa-btn-primary" id="aa-run-btn">开始试运行</button>
-          <button type="button" class="aa-btn" id="aa-settings-btn">规则与简历</button>
+          <button type="button" class="aa-btn" id="aa-scan-reply-btn" title="立即检查聊天列表中的 HR 新回复并自动发简历">巡检回复</button>
+          <button type="button" class="aa-btn" id="aa-settings-btn">设置</button>
         </div>
         <div class="aa-log-box" id="aa-log-box"></div>
       </div>
       <div class="aa-footer">
-        <button type="button" class="aa-link-btn" id="aa-apply-safe-preset" style="font-weight:600;color:#15803d;">一键套用超稳防封配置</button>
+        <button type="button" class="aa-link-btn" id="aa-apply-safe-preset" style="font-weight:600;color:#15803d;">一键套用高效稳健配置(~36个/10m)</button>
         <div class="aa-link-group">
           <button type="button" class="aa-link-btn" id="aa-export-csv">导出CSV</button>
           <button type="button" class="aa-link-btn" id="aa-export-debug">排错日志</button>
@@ -816,20 +820,42 @@
       await refreshStatus();
     });
 
+    const scanReplyBtn = panelEl.querySelector("#aa-scan-reply-btn");
+    scanReplyBtn.addEventListener("click", async () => {
+      scanReplyBtn.disabled = true;
+      scanReplyBtn.textContent = "巡检中…";
+      try {
+        const res = await Runner.scanRepliesManual();
+        await refreshStatus();
+        if (res && res.ok) {
+          const prefix = res.dryRun ? "[试运行预览] " : "";
+          showToast(
+            `${prefix}扫描候选 ${res.unreadFound || 0} 人，命中/发送 ${res.sentCount || 0} 份简历`,
+            res.sentCount > 0 ? "success" : "info"
+          );
+        } else if (res && res.reason) {
+          showToast(res.reason, "warn");
+        }
+      } finally {
+        scanReplyBtn.disabled = false;
+        scanReplyBtn.textContent = "巡检回复";
+      }
+    });
+
     panelEl.querySelector("#aa-export-csv").addEventListener("click", () => exportLogs("csv"));
     panelEl.querySelector("#aa-apply-safe-preset").addEventListener("click", async () => {
       if (!currentConfig) return;
       const ok = confirm(
-        "将把你的配置切换为「超稳防封档」（完全对齐纯净无假点击链路）：\n" +
-          "• 零假点击、零卡片 DOM 篡改、零裸调 detail.json（仅用列表自带「在线」筛选防 code:37）\n" +
-          "• 配额水位：上午40 + 下午40 = 80/日，近1小时上限 20\n" +
-          "• 操作节拍：沟通间隔 18~38s（三角随机），每4~6次长歇 50~120s\n" +
-          "• 定时护栏：09:00~20:30，+0~15m 随机抖动，周末静默\n" +
-          "• 精准过滤：排除猎头 + 排除外包/前端/测试/实习/运营等\n\n" +
+        "将把你的配置切换为方案 B「高效稳健档 (~36个/10分钟)」：\n" +
+          "• 聊天窗保活复用：同批次只开 1 次窗口与 WebSocket，省掉每次 4.5s 冷启动\n" +
+          "• 端到端节拍对齐：单岗总周期 11~18s（自动扣除聊天耗时），每10~14个轻休 18~32s\n" +
+          "• 配额水位：上午60 + 下午60 = 120/日，近1小时上限 60（半天整批约 17 分钟投完）\n" +
+          "• 回复自动发简历：开启顺路巡检 + 每 15 分钟低频巡检（自动过滤婉拒语、终身防重）\n" +
+          "• 零假点击、零卡片 DOM 篡改、零裸调 detail.json\n\n" +
           "（会完整保留你现有的自我介绍、公司黑名单和图片简历，确认应用吗？）"
       );
       if (!ok) return;
-      const preset = SAFETY_PRESETS.ultrasafe;
+      const preset = SAFETY_PRESETS.fastsafe;
       const mergedBlacklist = Array.from(
         new Set([...(currentConfig.companyBlacklist || []), ...DEFAULT_CONFIG.companyBlacklist])
       );
@@ -842,6 +868,12 @@
         companyBlacklist: mergedBlacklist,
         excludeHeadhunters: true,
         dedupeByHr: true,
+        useAutoSendResume: false,
+        autoReplyResume: {
+          ...DEFAULT_CONFIG.autoReplyResume,
+          ...(currentConfig.autoReplyResume || {}),
+          enabled: true
+        },
         schedule: { ...currentConfig.schedule, ...preset.schedule },
         pacing: { ...currentConfig.pacing, ...preset.pacing },
         safety: { ...currentConfig.safety, ...preset.safety }
@@ -850,7 +882,7 @@
       if (resp && resp.ok) {
         currentConfig = resp.config;
         renderPanelState();
-        showToast("已套用超稳防封配置并更新定时闹钟", "success");
+        showToast("已套用方案 B 高效稳健配置 (~36个/10分钟)", "success");
       }
     });
     panelEl.querySelector("#aa-export-debug").addEventListener("click", () => {
@@ -922,10 +954,58 @@
             </div>
 
             <div class="aa-group">
-              <div class="aa-group-title"><span>附件简历（可选）</span></div>
+              <div class="aa-group-title">
+                <span>HR 有回复时自动发简历（推荐）</span>
+              </div>
+              <label class="aa-check">
+                <input type="checkbox" id="cfg-replyResumeEnabled" />
+                <span>检测到 HR 回复消息或求简历卡片后，自动补发简历（每个 HR 终身仅发 1 次）</span>
+              </label>
+              <div class="aa-hint">
+                BOSS 在对方未回复前默认锁定发简历/发图片按钮（置灰 .unable）。开启本功能后，海投时顺路巡检未读回复，待机时低频定时巡检，权限一解锁即精准投递简历。
+              </div>
+              <div class="aa-grid-2">
+                <div class="aa-field">
+                  <label for="cfg-replyResumeMode">回复后发送简历类型</label>
+                  <select id="cfg-replyResumeMode">
+                    <option value="attachment_first">优先平台附件简历，失败回退图片简历（推荐）</option>
+                    <option value="attachment_only">仅发送平台附件 PDF 简历</option>
+                    <option value="image_only">仅发送本地上传的图片简历</option>
+                    <option value="both">平台附件简历 + 本地图片简历都发</option>
+                  </select>
+                </div>
+                <div class="aa-field">
+                  <label for="cfg-replyPeriodicMin">待机定时巡检间隔（分钟，5~120）</label>
+                  <input type="number" id="cfg-replyPeriodicMin" min="5" max="120" />
+                </div>
+                <div class="aa-field">
+                  <label for="cfg-replyPiggybackN">海投中每投 N 个顺路巡检一次</label>
+                  <input type="number" id="cfg-replyPiggybackN" min="1" max="20" />
+                </div>
+                <div class="aa-field">
+                  <label for="cfg-replyMaxPerScan">单次巡检最多处理会话数</label>
+                  <input type="number" id="cfg-replyMaxPerScan" min="1" max="20" />
+                </div>
+              </div>
+              <label class="aa-check">
+                <input type="checkbox" id="cfg-replyAutoAgreeCard" />
+                <span>遇到 HR 主动发来「求简历」卡片时，自动点击「同意」</span>
+              </label>
+              <label class="aa-check">
+                <input type="checkbox" id="cfg-replySkipNegative" />
+                <span>智能跳过“不合适/已招满/学历不符”等婉拒回复（防止尬发简历被举报）</span>
+              </label>
+              <label class="aa-check">
+                <input type="checkbox" id="cfg-replyPeriodicEnabled" />
+                <span>待机期间（安全活跃时段内）自动后台定时巡检未读回复</span>
+              </label>
+            </div>
+
+            <div class="aa-group">
+              <div class="aa-group-title"><span>首投阶段立即发附件简历（可选，通常需对方先回复才可用）</span></div>
               <label class="aa-check">
                 <input type="checkbox" id="cfg-useAutoSendResume" />
-                <span>投递成功后尝试点击「发简历」发送平台附件简历（需对方允许发简历）</span>
+                <span>刚点立即沟通时就尝试点「发简历」（建议关闭，改用上方「有回复时自动发简历」更快）</span>
               </label>
             </div>
           </div>
@@ -1028,30 +1108,30 @@
 
             <div class="aa-group">
               <div class="aa-group-title">
-                <span>防风控节奏与安全护栏</span>
+                <span>防风控节奏与安全护栏（方案 B 节拍扣除引擎）</span>
                 <div style="display:flex;gap:6px;flex-wrap:wrap;">
-                  <button type="button" class="aa-mini-btn" data-preset="ultrasafe">超稳防封(80/日)</button>
-                  <button type="button" class="aa-mini-btn" data-preset="balanced">稳健(100/日)</button>
-                  <button type="button" class="aa-mini-btn" data-preset="standard150">高配(150/日)</button>
+                  <button type="button" class="aa-mini-btn" data-preset="conservative">保守(80/日·~18个/10m)</button>
+                  <button type="button" class="aa-mini-btn" data-preset="fastsafe">高效稳健(120/日·~36个/10m)</button>
+                  <button type="button" class="aa-mini-btn" data-preset="turbo150">极速老号(150/日·~55个/10m)</button>
                 </div>
               </div>
-              <div class="aa-hint">采用纯净零假点击原生链路（不篡改岗位卡片 DOM、不发 isTrusted:false 合成点击），配合三角随机间隔、每小时上限与跳转验证页自动熔断锁。</div>
+              <div class="aa-hint">采用单批次聊天窗保活复用 + 端到端节拍对齐（下方目标周期<b>已自动扣除聊天发送耗时</b>，不重复叠加死睡），兼顾 3.5 倍提速与平稳请求指纹。</div>
               <div class="aa-grid-2">
                 <div class="aa-field">
-                  <label for="cfg-hourlyCap">近 1 小时安全上限（建议 ≤20~30）</label>
-                  <input type="number" id="cfg-hourlyCap" min="5" max="120" />
+                  <label for="cfg-hourlyCap">近 1 小时安全上限（建议 50~60）</label>
+                  <input type="number" id="cfg-hourlyCap" min="5" max="150" />
                 </div>
                 <div class="aa-field">
-                  <label for="cfg-maxScrollRounds">启动预滚动最大轮数（建议 ≤6）</label>
-                  <input type="number" id="cfg-maxScrollRounds" min="2" max="20" />
+                  <label for="cfg-maxScrollRounds">启动预滚动最大轮数（够配额即停）</label>
+                  <input type="number" id="cfg-maxScrollRounds" min="1" max="20" />
                 </div>
                 <div class="aa-field">
-                  <label for="cfg-delayMinSec">单次投递最小间隔（秒，建议 ≥15）</label>
-                  <input type="number" id="cfg-delayMinSec" min="3" max="120" step="1" />
+                  <label for="cfg-delayMinSec">单岗目标总周期下限（秒，含聊天耗时）</label>
+                  <input type="number" id="cfg-delayMinSec" min="4" max="120" step="1" />
                 </div>
                 <div class="aa-field">
-                  <label for="cfg-delayMaxSec">单次投递最大间隔（秒，建议 ≥30）</label>
-                  <input type="number" id="cfg-delayMaxSec" min="3" max="180" step="1" />
+                  <label for="cfg-delayMaxSec">单岗目标总周期上限（秒，含聊天耗时）</label>
+                  <input type="number" id="cfg-delayMaxSec" min="4" max="180" step="1" />
                 </div>
                 <div class="aa-field">
                   <label for="cfg-microEveryMin">长歇触发频次下限（次）</label>
@@ -1135,7 +1215,8 @@
               <div style="display:flex;flex-wrap:wrap;gap:8px;">
                 <button type="button" class="aa-mini-btn" id="aa-modal-export-csv">导出 CSV 投递日志</button>
                 <button type="button" class="aa-mini-btn" id="aa-modal-export-json">导出 JSON 投递日志</button>
-                <button type="button" class="aa-mini-btn danger" id="aa-clear-dedupe">清空历史去重库</button>
+                <button type="button" class="aa-mini-btn danger" id="aa-clear-dedupe">清空投递去重库</button>
+                <button type="button" class="aa-mini-btn danger" id="aa-clear-resume-sent">清空已发简历去重库</button>
                 <button type="button" class="aa-mini-btn danger" id="aa-reset-today">重置今日计数</button>
               </div>
             </div>
@@ -1241,7 +1322,8 @@
           data: ev.target.result
         });
         const chk = modalEl.querySelector("#cfg-useAutoSendImageResume");
-        if (chk) chk.checked = true;
+        const replyChk = modalEl.querySelector("#cfg-replyResumeEnabled");
+        if (chk && (!replyChk || !replyChk.checked)) chk.checked = true;
         renderResumesEditor();
         showToast(`已添加图片简历：${file.name}`, "success");
       };
@@ -1257,6 +1339,14 @@
       await refreshStatus();
       updateDataSummaryText();
       showToast("已清空历史去重库", "success");
+    });
+    modalEl.querySelector("#aa-clear-resume-sent").addEventListener("click", async () => {
+      if (!confirm("确认清空「HR 已自动发过简历」防重记录吗？")) return;
+      const res = await safeSendMessage({ type: "CLEAR_RESUME_SENT_KEYS" });
+      if (!res) return;
+      await refreshStatus();
+      updateDataSummaryText();
+      showToast("已清空已发简历去重记录", "success");
     });
     modalEl.querySelector("#aa-reset-today").addEventListener("click", async () => {
       if (!confirm("确认将今日上午/下午/总计配额计数清零吗？")) return;
@@ -1386,8 +1476,8 @@
     const el = modalEl.querySelector("#aa-data-summary");
     if (el) {
       el.textContent =
-        `当前已缓存持久化去重记录 ${metaCounts.appliedCount} 条，投递日志 ${metaCounts.logCount} 条，` +
-        `图片简历 ${draftImageResumes.length} 张。`;
+        `当前已缓存投递去重 ${metaCounts.appliedCount} 条，回复已处理简历去重 ${metaCounts.resumeSentCount} 人，` +
+        `投递日志 ${metaCounts.logCount} 条，图片简历 ${draftImageResumes.length} 张。`;
     }
   }
 
@@ -1404,6 +1494,16 @@
     modalEl.querySelector("#cfg-useAutoSendImageResume").checked =
       Boolean(c.useAutoSendImageResume) && draftImageResumes.length > 0;
     modalEl.querySelector("#cfg-useAutoSendResume").checked = Boolean(c.useAutoSendResume);
+
+    const rr = c.autoReplyResume || DEFAULT_CONFIG.autoReplyResume;
+    modalEl.querySelector("#cfg-replyResumeEnabled").checked = Boolean(rr.enabled);
+    modalEl.querySelector("#cfg-replyResumeMode").value = rr.mode || "attachment_first";
+    modalEl.querySelector("#cfg-replyPeriodicMin").value = rr.periodicIntervalMin || 15;
+    modalEl.querySelector("#cfg-replyPiggybackN").value = rr.piggybackEveryN || 3;
+    modalEl.querySelector("#cfg-replyMaxPerScan").value = rr.maxProcessPerScan || 5;
+    modalEl.querySelector("#cfg-replyAutoAgreeCard").checked = Boolean(rr.autoAgreeRequestCard);
+    modalEl.querySelector("#cfg-replySkipNegative").checked = Boolean(rr.skipNegativeReply);
+    modalEl.querySelector("#cfg-replyPeriodicEnabled").checked = Boolean(rr.periodicScanEnabled);
 
     modalEl.querySelector("#cfg-jobInclude").value = (c.jobInclude || []).join(", ");
     modalEl.querySelector("#cfg-jobExclude").value = (c.jobExclude || []).join(", ");
@@ -1493,7 +1593,14 @@
 
     const useImage = modalEl.querySelector("#cfg-useAutoSendImageResume").checked;
     if (useImage && draftImageResumes.length === 0) {
-      showToast("请先上传至少一张图片简历，或关闭自动发送图片简历开关", "warn");
+      showToast("请先上传至少一张图片简历，或关闭首投自动发送图片简历开关", "warn");
+      return;
+    }
+
+    const replyEnabled = modalEl.querySelector("#cfg-replyResumeEnabled").checked;
+    const replyMode = modalEl.querySelector("#cfg-replyResumeMode").value;
+    if (replyEnabled && replyMode === "image_only" && draftImageResumes.length === 0) {
+      showToast("回复发简历选了「仅发图片简历」，请先上传至少一张图片简历", "warn");
       return;
     }
 
@@ -1507,6 +1614,17 @@
       useAutoSendImageResume: useImage,
       useAutoSendResume: modalEl.querySelector("#cfg-useAutoSendResume").checked,
       greetingsList: validGreetings,
+
+      autoReplyResume: {
+        enabled: replyEnabled,
+        mode: replyMode,
+        autoAgreeRequestCard: modalEl.querySelector("#cfg-replyAutoAgreeCard").checked,
+        skipNegativeReply: modalEl.querySelector("#cfg-replySkipNegative").checked,
+        piggybackEveryN: Number(modalEl.querySelector("#cfg-replyPiggybackN").value) || 3,
+        periodicScanEnabled: modalEl.querySelector("#cfg-replyPeriodicEnabled").checked,
+        periodicIntervalMin: Number(modalEl.querySelector("#cfg-replyPeriodicMin").value) || 15,
+        maxProcessPerScan: Number(modalEl.querySelector("#cfg-replyMaxPerScan").value) || 5
+      },
 
       jobInclude: splitComma(modalEl.querySelector("#cfg-jobInclude").value),
       jobExclude: splitComma(modalEl.querySelector("#cfg-jobExclude").value),
@@ -1528,18 +1646,18 @@
 
       pacing: {
         ...currentConfig.pacing,
-        delayMinMs: Math.round((Number(modalEl.querySelector("#cfg-delayMinSec").value) || 18) * 1000),
-        delayMaxMs: Math.round((Number(modalEl.querySelector("#cfg-delayMaxSec").value) || 38) * 1000),
-        microPauseEveryMin: Number(modalEl.querySelector("#cfg-microEveryMin").value) || 4,
-        microPauseEveryMax: Number(modalEl.querySelector("#cfg-microEveryMax").value) || 6,
-        microPauseMinMs: Math.round((Number(modalEl.querySelector("#cfg-microMinSec").value) || 50) * 1000),
-        microPauseMaxMs: Math.round((Number(modalEl.querySelector("#cfg-microMaxSec").value) || 120) * 1000)
+        delayMinMs: Math.round((Number(modalEl.querySelector("#cfg-delayMinSec").value) || 11) * 1000),
+        delayMaxMs: Math.round((Number(modalEl.querySelector("#cfg-delayMaxSec").value) || 18) * 1000),
+        microPauseEveryMin: Number(modalEl.querySelector("#cfg-microEveryMin").value) || 10,
+        microPauseEveryMax: Number(modalEl.querySelector("#cfg-microEveryMax").value) || 14,
+        microPauseMinMs: Math.round((Number(modalEl.querySelector("#cfg-microMinSec").value) || 18) * 1000),
+        microPauseMaxMs: Math.round((Number(modalEl.querySelector("#cfg-microMaxSec").value) || 32) * 1000)
       },
 
       safety: {
         ...currentConfig.safety,
-        hourlyCap: Number(modalEl.querySelector("#cfg-hourlyCap").value) || 35,
-        maxScrollRounds: Number(modalEl.querySelector("#cfg-maxScrollRounds").value) || 10,
+        hourlyCap: Number(modalEl.querySelector("#cfg-hourlyCap").value) || 60,
+        maxScrollRounds: Number(modalEl.querySelector("#cfg-maxScrollRounds").value) || 4,
         activeHoursStart: modalEl.querySelector("#cfg-activeHoursStart").value || "08:30",
         activeHoursEnd: modalEl.querySelector("#cfg-activeHoursEnd").value || "21:30",
         scheduleJitterMaxMin: Math.max(0, Number(modalEl.querySelector("#cfg-scheduleJitterMaxMin").value) || 0),
@@ -1603,6 +1721,11 @@
       renderPanelState();
     } else if (event === "run_state_updated" && payload) {
       currentRunState = payload;
+      renderPanelState();
+    } else if (event === "reply_resume_updated" && payload) {
+      if (payload.resumeSentCount !== undefined) {
+        metaCounts.resumeSentCount = Number(payload.resumeSentCount) || 0;
+      }
       renderPanelState();
     } else if (event === "state") {
       refreshStatus();

@@ -143,14 +143,14 @@ test("HR 活跃度判定: 在线免详情优化、严格模式与不活跃标签
   assert.equal(Rules.matchHrActivity("", false, looseCfg).ok, true);
 });
 
-test("配额与定时逻辑: 默认超稳 40+40=80/日 及 150/日 高配档均严格封顶", () => {
+test("配额与定时逻辑: 默认高效稳健 60+60=120/日 及 150/日 高配档均严格封顶", () => {
   const safeCfg = Rules.mergeConfig({});
-  assert.equal(safeCfg.schedule.morningCap, 40);
-  assert.equal(safeCfg.schedule.afternoonCap, 40);
-  assert.equal(safeCfg.schedule.dailyCap, 80);
-  assert.equal(safeCfg.safety.hourlyCap, 20);
+  assert.equal(safeCfg.schedule.morningCap, 60);
+  assert.equal(safeCfg.schedule.afternoonCap, 60);
+  assert.equal(safeCfg.schedule.dailyCap, 120);
+  assert.equal(safeCfg.safety.hourlyCap, 60);
   assert.equal(
-    Rules.computeQuotaStatus({ morning: 40, afternoon: 0, total: 40 }, safeCfg, "morning", 10).allowed,
+    Rules.computeQuotaStatus({ morning: 60, afternoon: 0, total: 60 }, safeCfg, "morning", 10).allowed,
     false
   );
 
@@ -224,7 +224,7 @@ test("matchResumeByPosition 与 buildCsv: 智能匹配图片简历和 CSV 转义
   assert.ok(csv.includes('"测试""引号"",公司"'));
 });
 
-test("DEFAULT_CONFIG 满足超稳防封默认值与配置规范化边界", () => {
+test("DEFAULT_CONFIG 满足方案 B 高效稳健默认值与配置规范化边界", () => {
   assert.equal(DEFAULT_CONFIG.allowDirectDetailApi, false);
   assert.deepEqual(toPlain(DEFAULT_CONFIG.recruiterActivityStatus), ["在线"]);
   assert.deepEqual(toPlain(DEFAULT_CONFIG.jobInclude), ["java", "ai", "agent", "大模型", "后端"]);
@@ -234,18 +234,26 @@ test("DEFAULT_CONFIG 满足超稳防封默认值与配置规范化边界", () =>
   assert.equal(DEFAULT_CONFIG.dryRun, true);
   assert.equal(DEFAULT_CONFIG.excludeHeadhunters, true);
   assert.equal(DEFAULT_CONFIG.greetingsList.length, 2);
+  assert.equal(DEFAULT_CONFIG.pacing.delayMinMs, 11000);
+  assert.equal(DEFAULT_CONFIG.pacing.delayMaxMs, 18000);
+  assert.equal(DEFAULT_CONFIG.autoReplyResume.enabled, true);
+  assert.equal(DEFAULT_CONFIG.autoReplyResume.mode, "attachment_first");
 
-  // 异常配置纠正：薪资上下限倒挂、非法时间、空自我介绍
+  // 异常配置纠正：薪资上下限倒挂、非法时间、空自我介绍、非法回复发简历模式
   const fixed = Rules.mergeConfig({
     salaryMinK: 20,
     salaryMaxK: 10,
     schedule: { morningTime: "99:99" },
-    greetingsList: [{ id: "x", content: "   " }]
+    greetingsList: [{ id: "x", content: "   " }],
+    autoReplyResume: { mode: "unknown_mode", periodicIntervalMin: 1, maxProcessPerScan: 99 }
   });
   assert.equal(fixed.salaryMinK, 10);
   assert.equal(fixed.salaryMaxK, 20);
   assert.equal(fixed.schedule.morningTime, "10:30");
   assert.equal(fixed.greetingsList.length, 2);
+  assert.equal(fixed.autoReplyResume.mode, "attachment_first");
+  assert.equal(fixed.autoReplyResume.periodicIntervalMin, 5);
+  assert.equal(fixed.autoReplyResume.maxProcessPerScan, 20);
 });
 
 test("scanSensitiveContact: 准确拦截手机号/微信/QQ/邮箱/外链，不误杀正常技术文案", () => {
@@ -280,30 +288,63 @@ test("每小时安全上限、活跃时段窗、定时抖动与拟人化延时�
   const cfg = Rules.mergeConfig({});
   const now = new Date(2026, 11, 18, 10, 40, 0); // 2026-12-18 周五 10:40
 
-  // 默认超稳档：过去 1 小时投递 20 条应触发小时上限拦截
-  const recentLogs = Array.from({ length: 20 }, (_, i) => ({
-    time: new Date(now.getTime() - i * 60 * 1000).toISOString()
+  // 默认高效稳健档：过去 1 小时投递 60 条应触发小时上限拦截
+  const recentLogs = Array.from({ length: 60 }, (_, i) => ({
+    time: new Date(now.getTime() - i * 30 * 1000).toISOString()
   }));
   const oldLog = { time: new Date(now.getTime() - 90 * 60 * 1000).toISOString() };
-  assert.equal(Rules.computeHourlyUsed([...recentLogs, oldLog], now), 20);
+  assert.equal(Rules.computeHourlyUsed([...recentLogs, oldLog], now), 60);
 
-  const hourlyBlocked = Rules.computeQuotaStatus({ morning: 20, afternoon: 0, total: 20 }, cfg, "morning", 20);
+  const hourlyBlocked = Rules.computeQuotaStatus({ morning: 60, afternoon: 0, total: 60 }, cfg, "morning", 60);
   assert.equal(hourlyBlocked.allowed, false);
-  assert.match(hourlyBlocked.reason, /1 小时/);
+  assert.match(hourlyBlocked.reason, /1 小时|上午/);
 
-  // 活跃时段校验：凌晨 02:00 拦住，白天 10:40 放行；默认周末静默拦截周六
+  const hourlyOnlyBlocked = Rules.computeQuotaStatus({ morning: 20, afternoon: 0, total: 20 }, cfg, "morning", 60);
+  assert.equal(hourlyOnlyBlocked.allowed, false);
+  assert.match(hourlyOnlyBlocked.reason, /1 小时/);
+
+  // 活跃时段校验：凌晨 02:00 拦住，白天 10:40 放行；开启周末静默后拦截周六
   assert.equal(Rules.isWithinActiveWindow(cfg, new Date(2026, 11, 18, 2, 0, 0)).allowed, false);
   assert.equal(Rules.isWithinActiveWindow(cfg, now).allowed, true);
-  assert.equal(Rules.isWithinActiveWindow(cfg, new Date(2026, 11, 19, 10, 40, 0)).allowed, false);
+  assert.equal(Rules.isWithinActiveWindow(cfg, new Date(2026, 11, 19, 10, 40, 0)).allowed, true);
+  const weekendSkipCfg = Rules.mergeConfig({ safety: { skipWeekends: true } });
+  assert.equal(Rules.isWithinActiveWindow(weekendSkipCfg, new Date(2026, 11, 19, 10, 40, 0)).allowed, false);
 
   // 定时抖动：10:30 叠加 0~15 分钟应在 [次日10:30, 次日10:45] 范围内
   const baseTs = new Date(2026, 11, 19, 10, 30, 0).getTime();
   const jitterTs = Rules.nextTriggerTimestamp("10:30", now, 15);
   assert.ok(jitterTs >= baseTs && jitterTs <= baseTs + 15 * 60 * 1000);
 
-  // 拟人化延时与打字延迟在合理区间内
-  const d = Rules.humanRandomDelay(18000, 38000);
-  assert.ok(d >= 18000 && d <= 38000);
+  // 拟人化延时与方案 B 紧凑打字延迟在合理区间内
+  const d = Rules.humanRandomDelay(11000, 18000);
+  assert.ok(d >= 11000 && d <= 18000);
   const t = Rules.estimateTypingDelayMs("您好，看到贵司在招 Java 与 AI Agent 开发岗位，方便进一步交流吗？");
-  assert.ok(t >= 1000 && t <= 4800);
+  assert.ok(t >= 400 && t <= 1150);
+});
+
+test("computeRemainingCycleWait: 端到端节拍扣除耗时与保底尾间隔", () => {
+  const start = 100000;
+  // 目标 14s，聊天已耗时 5.5s -> 仅需补等 8.5s
+  assert.equal(Rules.computeRemainingCycleWait(start, start + 5500, 14000, 1500), 8500);
+  // 目标 12s，聊天耗时 13s -> 仍有 1.5s 保底间距防连发
+  assert.equal(Rules.computeRemainingCycleWait(start, start + 13000, 12000, 1500), 1500);
+  // 时钟回拨容错
+  assert.equal(Rules.computeRemainingCycleWait(start, start - 100, 12000, 1500), 12000);
+});
+
+test("buildHrResumeKey 与 classifyHrReplyIntent: HR 去重键及回复意图识别", () => {
+  assert.equal(
+    Rules.buildHrResumeKey("王女士", "星辰科技"),
+    "boss:resume_sent:王女士::星辰科技"
+  );
+  assert.equal(
+    Rules.buildHrResumeKey("  ", "  "),
+    ""
+  );
+
+  assert.equal(Rules.classifyHrReplyIntent("").intent, "empty");
+  assert.equal(Rules.classifyHrReplyIntent("抱歉，这个岗位和您的背景不太合适").intent, "negative");
+  assert.equal(Rules.classifyHrReplyIntent("不好意思，该岗位已招满暂停招聘了").intent, "negative");
+  assert.equal(Rules.classifyHrReplyIntent("方便发一份简历看看吗？").intent, "request_resume");
+  assert.equal(Rules.classifyHrReplyIntent("你好，看下你的项目经验，方便聊聊吗").intent, "positive");
 });

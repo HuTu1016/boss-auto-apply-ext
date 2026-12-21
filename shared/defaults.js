@@ -7,14 +7,18 @@
     DAILY_STATS: "auto_apply_daily_stats",
     APPLIED_KEYS: "auto_apply_applied_keys",
     APPLY_LOGS: "auto_apply_logs",
-    RUN_STATE: "auto_apply_run_state"
+    RUN_STATE: "auto_apply_run_state",
+    RESUME_SENT_KEYS: "auto_apply_resume_sent_keys",
+    RESUME_REPLY_LOGS: "auto_apply_resume_reply_logs"
   };
 
   const LIMITS = {
     MAX_IMAGE_RESUMES: 5,
     MAX_IMAGE_SIZE_BYTES: 1024 * 1024,
     MAX_APPLIED_KEYS: 5000,
-    MAX_APPLY_LOGS: 2000
+    MAX_APPLY_LOGS: 2000,
+    MAX_RESUME_SENT_KEYS: 5000,
+    MAX_RESUME_REPLY_LOGS: 500
   };
 
   const HR_ACTIVITY_OPTIONS = [
@@ -48,96 +52,96 @@
     {
       id: "g2",
       content:
-        "{方便的话|如果您有空}，我可以发一份简历给您进一步了解，{期待您的回复|盼复}！"
+        "{方便的话|如果您有空}，欢迎随时沟通，您回复后我第一时间把简历发您过目，{期待您的回复|盼复}！"
     }
   ];
 
-  // 一键安全预设（默认采用超稳防封档；老号稳定运行几天后可自行升档至 100 或 150）
+  // 三档速度-安全预设（均基于单窗口保活复用 + 端到端节拍扣除算法）
   const SAFETY_PRESETS = {
-    ultrasafe: {
-      label: "超稳防封档 (80/日 · 推荐)",
+    conservative: {
+      label: "保守预热档 (80/日 · ~18个/10min)",
       allowDirectDetailApi: false,
       recruiterActivityStatus: ["在线"],
       schedule: { morningCap: 40, afternoonCap: 40, dailyCap: 80 },
       pacing: {
-        delayMinMs: 18000,
-        delayMaxMs: 38000,
-        microPauseEveryMin: 4,
-        microPauseEveryMax: 6,
-        microPauseMinMs: 50000,
-        microPauseMaxMs: 120000,
+        delayMinMs: 22000,
+        delayMaxMs: 36000,
+        microPauseEveryMin: 6,
+        microPauseEveryMax: 9,
+        microPauseMinMs: 35000,
+        microPauseMaxMs: 65000,
         detailDelayMinMs: 2500,
         detailDelayMaxMs: 4500
       },
       safety: {
-        hourlyCap: 20,
+        hourlyCap: 25,
         scheduleJitterMaxMin: 15,
         activeHoursStart: "09:00",
         activeHoursEnd: "20:30",
         skipWeekends: true,
         blockContactInText: true,
-        preChatDelayMinMs: 2200,
-        preChatDelayMaxMs: 4500,
-        maxScrollRounds: 6
+        preChatDelayMinMs: 900,
+        preChatDelayMaxMs: 1600,
+        maxScrollRounds: 4
       }
     },
-    balanced: {
-      label: "稳健老号档 (100/日)",
+    fastsafe: {
+      label: "高效稳健档 (120/日 · ~36个/10min · 推荐)",
       allowDirectDetailApi: false,
       recruiterActivityStatus: ["在线"],
-      schedule: { morningCap: 50, afternoonCap: 50, dailyCap: 100 },
+      schedule: { morningCap: 60, afternoonCap: 60, dailyCap: 120 },
       pacing: {
-        delayMinMs: 15000,
-        delayMaxMs: 30000,
-        microPauseEveryMin: 5,
-        microPauseEveryMax: 7,
-        microPauseMinMs: 45000,
-        microPauseMaxMs: 100000,
-        detailDelayMinMs: 2200,
-        detailDelayMaxMs: 4000
-      },
-      safety: {
-        hourlyCap: 28,
-        scheduleJitterMaxMin: 12,
-        activeHoursStart: "09:00",
-        activeHoursEnd: "21:00",
-        skipWeekends: false,
-        blockContactInText: true,
-        preChatDelayMinMs: 2000,
-        preChatDelayMaxMs: 4200,
-        maxScrollRounds: 8
-      }
-    },
-    standard150: {
-      label: "高配双批档 (150/日)",
-      allowDirectDetailApi: false,
-      recruiterActivityStatus: ["在线"],
-      schedule: { morningCap: 75, afternoonCap: 75, dailyCap: 150 },
-      pacing: {
-        delayMinMs: 12000,
-        delayMaxMs: 26000,
-        microPauseEveryMin: 5,
-        microPauseEveryMax: 8,
-        microPauseMinMs: 40000,
-        microPauseMaxMs: 95000,
+        delayMinMs: 11000,
+        delayMaxMs: 18000,
+        microPauseEveryMin: 10,
+        microPauseEveryMax: 14,
+        microPauseMinMs: 18000,
+        microPauseMaxMs: 32000,
         detailDelayMinMs: 2000,
-        detailDelayMaxMs: 3800
+        detailDelayMaxMs: 3500
       },
       safety: {
-        hourlyCap: 35,
+        hourlyCap: 60,
         scheduleJitterMaxMin: 10,
         activeHoursStart: "08:30",
         activeHoursEnd: "21:30",
         skipWeekends: false,
         blockContactInText: true,
-        preChatDelayMinMs: 1800,
-        preChatDelayMaxMs: 3800,
-        maxScrollRounds: 10
+        preChatDelayMinMs: 600,
+        preChatDelayMaxMs: 1100,
+        maxScrollRounds: 4
+      }
+    },
+    turbo150: {
+      label: "极速老号档 (150/日 · ~55个/10min)",
+      allowDirectDetailApi: false,
+      recruiterActivityStatus: ["在线"],
+      schedule: { morningCap: 75, afternoonCap: 75, dailyCap: 150 },
+      pacing: {
+        delayMinMs: 7000,
+        delayMaxMs: 12000,
+        microPauseEveryMin: 12,
+        microPauseEveryMax: 16,
+        microPauseMinMs: 15000,
+        microPauseMaxMs: 25000,
+        detailDelayMinMs: 1800,
+        detailDelayMaxMs: 3200
+      },
+      safety: {
+        hourlyCap: 80,
+        scheduleJitterMaxMin: 8,
+        activeHoursStart: "08:30",
+        activeHoursEnd: "21:30",
+        skipWeekends: false,
+        blockContactInText: true,
+        preChatDelayMinMs: 450,
+        preChatDelayMaxMs: 850,
+        maxScrollRounds: 5
       }
     }
   };
 
-  // 默认采用超稳防封配置：零假点击、零卡片DOM篡改、零裸调 detail.json（仅用列表自带「在线」筛选）
+  // 默认采用方案 B「高效稳健档」：聊天窗批次保活复用 + 端到端节拍对齐（约 35~39 个/10分钟，提速 3.5 倍）
   const DEFAULT_CONFIG = {
     // 是否允许主动调用 /wapi/zpgeek/job/detail.json（容易触发 code:37，默认强制关闭）
     allowDirectDetailApi: false,
@@ -163,45 +167,58 @@
     excludeHeadhunters: true,
     dedupeByHr: true,
 
-    // 投递后独立窗口自动沟通配置
+    // 首次投递后独立窗口自动沟通配置（开启 autoReplyResume 时，简历留到 HR 回复解锁后再精准发送）
     useAutoSendGreeting: true,
     useAutoSendResume: false,
     useAutoSendImageResume: false,
     greetingsList: DEFAULT_GREETINGS,
 
-    // 定时分批与配额（默认超稳 40+40=80/日，老号稳住后可一键切 100/日 或 150/日）
+    // HR 有回复时自动发简历配置
+    autoReplyResume: {
+      enabled: true,
+      // "attachment_first"(优先发平台附件简历，失败或不可用时尝试图片简历) | "attachment_only" | "image_only" | "both"
+      mode: "attachment_first",
+      autoAgreeRequestCard: true, // 自动点击 HR「求简历」卡片的「同意」按钮
+      skipNegativeReply: true, // 自动过滤“不合适/已招满”等婉拒回复，绝不尬发简历
+      piggybackEveryN: 3, // 海投进行中每投 N 个岗位顺路扫描一次未读回复（0 额外开窗开销）
+      periodicScanEnabled: true, // 待机期间启用低频定时巡检未读回复
+      periodicIntervalMin: 15, // 定时巡检基础间隔（分钟，后台自动叠加随机抖动）
+      maxProcessPerScan: 5 // 单次巡检最多处理的未读回复会话数
+    },
+
+    // 定时分批与配额（默认 60+60=120/日，也可在面板一键切 150/日）
     schedule: {
       enabled: true,
       morningTime: "10:30",
-      morningCap: 40,
+      morningCap: 60,
       afternoonTime: "14:30",
-      afternoonCap: 40,
-      dailyCap: 80
+      afternoonCap: 60,
+      dailyCap: 120
     },
 
-    // 拟人化防风控随机节奏（三角分布随机）
+    // 端到端目标总周期（已包含聊天发送耗时，主循环自动扣除已耗时间）
     pacing: {
-      delayMinMs: 18000,
-      delayMaxMs: 38000,
-      microPauseEveryMin: 4,
-      microPauseEveryMax: 6,
-      microPauseMinMs: 50000,
-      microPauseMaxMs: 120000,
-      detailDelayMinMs: 2500,
-      detailDelayMaxMs: 4500
+      delayMinMs: 11000,
+      delayMaxMs: 18000,
+      microPauseEveryMin: 10,
+      microPauseEveryMax: 14,
+      microPauseMinMs: 18000,
+      microPauseMaxMs: 32000,
+      detailDelayMinMs: 2000,
+      detailDelayMaxMs: 3500
     },
 
     // 账号安全护栏
     safety: {
-      hourlyCap: 20, // 近 1 小时上限 20，压低频控风险
-      scheduleJitterMaxMin: 15, // 定时启动随机滞后 0~15 分钟，消除准点特征
-      activeHoursStart: "09:00",
-      activeHoursEnd: "20:30",
-      skipWeekends: true, // 周末 HR 少，默认跳过定时投递
-      blockContactInText: true, // 发送前硬拦截手机号/微信/QQ/邮箱/外链
-      preChatDelayMinMs: 2200,
-      preChatDelayMaxMs: 4500,
-      maxScrollRounds: 6 // 单次启动缓滚最多 6 轮，杜绝开场狂拉列表
+      hourlyCap: 60, // 近 1 小时上限 60，保证半天整批 60 个可 16~18 分钟一气呵成跑完
+      scheduleJitterMaxMin: 10, // 定时启动随机滞后 0~10 分钟
+      activeHoursStart: "08:30",
+      activeHoursEnd: "21:30",
+      skipWeekends: false,
+      blockContactInText: true,
+      preChatDelayMinMs: 600,
+      preChatDelayMaxMs: 1100,
+      maxScrollRounds: 4 // 配额感知短滚最多 4 轮，够候选数立即提前开投
     },
 
     // 试运行模式（默认开启，0 接口调用、0 DOM 改动纯日志演练）
